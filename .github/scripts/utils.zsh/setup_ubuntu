@@ -35,6 +35,14 @@ if (( ! (${skips[(Ie)all]} + ${skips[(Ie)deps]}) )) {
     sudo apt-get install ${apt_args} gcc-${${target##*-}//_/-}-linux-gnu g++-${${target##*-}//_/-}-linux-gnu
   }
 
+  # Ubuntu 26.04 runners use the amd64v3 architecture variant. The OBS PPA only
+  # builds plain amd64, so with the variant on, apt only sees the archive's older
+  # obs-studio, which has no libobs CMake package. Turn the variant off.
+  local -a variant_configs=(
+    ${(f)"$(grep -l 'Architecture-Variants' /etc/apt/apt.conf.d/* 2>/dev/null)"}
+  )
+  if (( ${#variant_configs} )) sudo rm -f ${variant_configs}
+
   sudo add-apt-repository --yes ppa:obsproject/obs-studio
   sudo apt update
 

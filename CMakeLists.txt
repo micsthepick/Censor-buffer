@@ -32,6 +32,11 @@ if(ENABLE_QT)
     ${CMAKE_PROJECT_NAME}
     PROPERTIES AUTOMOC ON AUTOUIC ON AUTORCC ON
   )
+  if(APPLE)
+    # AUTOMOC runs clang inside an Xcode script phase to collect predefined macros. Xcode 26
+    # exports several *_DEPLOYMENT_TARGET variables there, which clang rejects as conflicting.
+    set_target_properties(${CMAKE_PROJECT_NAME} PROPERTIES AUTOMOC_COMPILER_PREDEFINES OFF)
+  endif()
 endif()
 
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/plugin-main.c)
