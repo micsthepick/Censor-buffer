@@ -71,10 +71,10 @@ section is up to you, with a **Mute audio** checkbox:
 
 ## Stopping
 
-- **Stop after delay** (dock button or hotkey) follows the same pattern as OBS's own Stream Delay:
+- **Stop after delay** (Controls dock button, hotkey or obs-websocket) follows the same pattern as OBS's own Stream Delay:
   1. The moment you press it is marked as the stop point.
-  2. Your outputs keep running so everything already in the buffer still airs, with a countdown in
-     the dock.
+  2. Your outputs keep running so everything already in the buffer still airs, with a countdown on
+     the Stop after delay button.
   3. When the last moment before the stop point has aired, the plugin stops **all** delayed outputs:
      stream, recording, replay buffer and virtual camera.
   - There is no cancel once it has started (OBS's Stream Delay doesn't offer one either).
@@ -86,8 +86,7 @@ section is up to you, with a **Mute audio** checkbox:
 
 ## Preview and studio mode
 
-- **Normal mode:** the preview shows the delayed picture, which is what's airing. The censor buffer
-  dock shows what's live and what's about to air.
+- **Normal mode:** the preview shows the delayed picture, which is what's airing.
 - **Studio mode:** *Program* shows the delayed picture; *Preview* stays live.
 
 ## OBS's Stream Delay
@@ -117,8 +116,9 @@ captions either.)
 
 The censor buffer delays the main canvas only. Other canvases — Aitum Vertical, Enhanced
 Broadcasting's extra canvas, or the virtual camera in Scene or Source mode — are **not delayed**,
-but their **audio may be**, so their outputs can be out of sync by the delay length. The plugin
-warns when another canvas is active. Support for other canvases may come later.
+but their **audio is**, because every canvas shares OBS's audio. Their outputs are out of sync by the
+delay length. The plugin warns, naming the output, when an output on another canvas is running.
+Support for other canvases may come later.
 
 ## Enhanced Broadcasting
 
@@ -128,13 +128,17 @@ round), that track may air undelayed.
 
 ## Memory
 
-The buffer is kept in GPU memory, at your canvas resolution (not your output resolution), stored as
-8-bit NV12. Approximate size at 60 fps:
+The buffer is kept in GPU memory, at your canvas resolution (not your output resolution). With an
+8-bit colour format it's stored as NV12. Approximate size at 60 fps:
 
 | Canvas | 2 s | 5 s | 10 s |
 |---|---|---|---|
 | 1920×1080 | 0.37 GB | 0.93 GB | 1.87 GB |
 | 2560×1440 | 0.66 GB | 1.66 GB | 3.32 GB |
+
+With a 10-bit or HDR colour format (*Settings → Advanced → Video*), frames are stored at half-float
+precision so HDR highlights survive, which takes **twice** the memory shown above. The settings
+window shows the estimate for your current canvas.
 
 If the buffer can't be allocated on the GPU, the censor buffer won't arm and asks you to shorten the
 delay, lower your canvas resolution or close other programs using the GPU. There is no fallback to

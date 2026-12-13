@@ -1,4 +1,6 @@
-// Censor Buffer: stores program frames as NV12 (full-range BT.709) and reads them back.
+// Censor Buffer: stores program frames as Y and UV planes (full-range BT.709 maths) and reads them back.
+// 8-bit canvases use NV12 (8-bit planes, values clamped to 0..1). 10-bit and HDR canvases hold linear values
+// that can go above 1, so they use half-float planes and the *Float techniques, which don't clamp.
 // Encoding and decoding use the same fixed conversion, so colours survive the round trip whatever the canvas
 // colour space is. Values are copied as stored, without sRGB conversion.
 
@@ -55,15 +57,37 @@ float4 PSEncodeUV(VertData v_in) : TARGET
 	return float4(u, v, 0.0, 1.0);
 }
 
-float4 PSDecode(VertData v_in) : TARGET
+float3 decode_rgb(float2 uv)
 {
-	float y = plane_y.Sample(point_sampler, v_in.uv).r;
-	float2 c = plane_uv.Sample(linear_sampler, v_in.uv).rg - 0.5;
-	float3 rgb = float3(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x);
-	return float4(saturate(rgb), 1.0);
+	float y = plane_y.Sample(point_sampler, uv).r;
+	float2 c = plane_uv.Sample(linear_sampler, uv).rg - 0.5;
+	return float3(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x);
 }
 
-// Plain copy with linear filtering, used to shrink and grow images for blur and to draw the placeholder image.
+float4 PSDecode(VertData v_in) : TARGET
+{
+	return float4(saturate(decode_rgb(v_in.uv)), 1.0);
+}
+
+float4 PSEncodeYFloat(VertData v_in) : TARGET
+{
+	float y = luma(image.Sample(point_sampler, v_in.uv).rgb);
+	return float4(y, y, y, 1.0);
+}
+
+float4 PSEncodeUVFloat(VertData v_in) : TARGET
+{
+	float3 rgb = image.Sample(linear_sampler, v_in.uv).rgb;
+	float y = luma(rgb);
+	return float4((rgb.b - y) / 1.8556 + 0.5, (rgb.r - y) / 1.5748 + 0.5, 0.0, 1.0);
+}
+
+float4 PSDecodeFloat(VertData v_in) : TARGET
+{
+	return float4(decode_rgb(v_in.uv), 1.0);
+}
+
+// Copy with linear filtering, used to shrink and grow images for blur and to draw the placeholder image.
 float4 PSCopy(VertData v_in) : TARGET
 {
 	return image.Sample(linear_sampler, v_in.uv);
@@ -93,6 +117,33 @@ technique Decode
 	{
 		vertex_shader = VSDefault(v_in);
 		pixel_shader  = PSDecode(v_in);
+	}
+}
+
+technique EncodeYFloat
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSEncodeYFloat(v_in);
+	}
+}
+
+technique EncodeUVFloat
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSEncodeUVFloat(v_in);
+	}
+}
+
+technique DecodeFloat
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSDecodeFloat(v_in);
 	}
 }
 

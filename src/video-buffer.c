@@ -40,6 +40,7 @@ struct picture {
 
 static struct {
 	bool active;
+	bool hdr; /* 10-bit/HDR canvas: linear half-float values, stored in half-float planes */
 	uint32_t width;
 	uint32_t height;
 	uint64_t delay_ns;
@@ -54,7 +55,7 @@ static struct {
 	gs_eparam_t *p_image;
 	gs_eparam_t *p_plane_y;
 	gs_eparam_t *p_plane_uv;
-	gs_technique_t *t_encode_y;
+	gs_technique_t *t_encode_y; /* the 8-bit or float variant, to suit the canvas */
 	gs_technique_t *t_encode_uv;
 	gs_technique_t *t_decode;
 	gs_technique_t *t_copy;
@@ -172,7 +173,11 @@ static void draw_image(const struct picture *pic)
 	gs_blend_function(GS_BLEND_SRCALPHA, GS_BLEND_INVSRCALPHA);
 	gs_matrix_push();
 	gs_matrix_translate3f(((float)vb.width - w) / 2.0f, ((float)vb.height - h) / 2.0f, 0.0f);
-	gs_effect_set_texture(vb.p_image, tex);
+	/* Images are sRGB-encoded; 10-bit/HDR canvases hold linear values, with 1.0 as SDR white. */
+	if (vb.hdr)
+		gs_effect_set_texture_srgb(vb.p_image, tex);
+	else
+		gs_effect_set_texture(vb.p_image, tex);
 	size_t passes = gs_technique_begin(vb.t_copy);
 	for (size_t i = 0; i < passes; i++) {
 		if (gs_technique_begin_pass(vb.t_copy, i)) {
@@ -304,19 +309,46 @@ static size_t slots_for(uint32_t delay_ms, const struct obs_video_info *ovi)
 	return (size_t)frames + 3;
 }
 
+/* Mirrors obs_init_textures() in libobs/obs.c (OBS 33): these formats render the canvas in half float. */
+static bool is_high_precision(enum video_format format)
+{
+	switch (format) {
+	case VIDEO_FORMAT_I010:
+	case VIDEO_FORMAT_P010:
+	case VIDEO_FORMAT_I210:
+	case VIDEO_FORMAT_I412:
+	case VIDEO_FORMAT_YA2L:
+	case VIDEO_FORMAT_P216:
+	case VIDEO_FORMAT_P416:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/* NV12 takes 1.5 bytes a pixel; half-float Y and UV planes take 3. */
+static uint64_t frame_bytes(uint32_t width, uint32_t height, bool hdr)
+{
+	uint64_t pixels = (uint64_t)width * height;
+	return hdr ? pixels * 3 : pixels * 3 / 2;
+}
+
 uint64_t cb_video_buffer_bytes(uint32_t delay_ms)
 {
 	struct obs_video_info ovi;
 	if (!obs_get_video_info(&ovi))
 		return 0;
-	uint64_t frame = (uint64_t)ovi.base_width * ovi.base_height * 3 / 2;
-	return frame * slots_for(delay_ms, &ovi);
+	return frame_bytes(ovi.base_width, ovi.base_height, is_high_precision(ovi.output_format)) *
+	       slots_for(delay_ms, &ovi);
 }
 
 static void colour_to_vec4(struct vec4 *out, uint32_t colour)
 {
-	/* Stored values are written as they are, so the colour stays in the canvas's encoded (sRGB) form. */
-	vec4_from_rgba(out, colour);
+	/* 8-bit canvases hold sRGB-encoded values, written as they are. 10-bit/HDR canvases hold linear values. */
+	if (vb.hdr)
+		vec4_from_rgba_srgb(out, colour);
+	else
+		vec4_from_rgba(out, colour);
 }
 
 static void set_up_picture(struct picture *pic, int kind, uint32_t colour, const char *image_path)
@@ -379,9 +411,9 @@ static bool load_effect(void)
 	vb.p_image = gs_effect_get_param_by_name(vb.effect, "image");
 	vb.p_plane_y = gs_effect_get_param_by_name(vb.effect, "plane_y");
 	vb.p_plane_uv = gs_effect_get_param_by_name(vb.effect, "plane_uv");
-	vb.t_encode_y = gs_effect_get_technique(vb.effect, "EncodeY");
-	vb.t_encode_uv = gs_effect_get_technique(vb.effect, "EncodeUV");
-	vb.t_decode = gs_effect_get_technique(vb.effect, "Decode");
+	vb.t_encode_y = gs_effect_get_technique(vb.effect, vb.hdr ? "EncodeYFloat" : "EncodeY");
+	vb.t_encode_uv = gs_effect_get_technique(vb.effect, vb.hdr ? "EncodeUVFloat" : "EncodeUV");
+	vb.t_decode = gs_effect_get_technique(vb.effect, vb.hdr ? "DecodeFloat" : "Decode");
 	vb.t_copy = gs_effect_get_technique(vb.effect, "Copy");
 	return vb.p_image && vb.p_plane_y && vb.p_plane_uv && vb.t_encode_y && vb.t_encode_uv && vb.t_decode &&
 	       vb.t_copy;
@@ -426,10 +458,15 @@ enum cb_video_result cb_video_arm(const struct cb_settings *settings)
 	obs_enter_graphics();
 	free_buffer();
 
-	/* NV12 storage is 8-bit. OBS renders 8-bit canvases to GS_BGRA, and 10-bit/HDR ones to GS_RGBA16F. */
+	/* OBS renders 8-bit canvases to GS_BGRA, and 10-bit/HDR ones to GS_RGBA16F. */
 	gs_texture_t *main_tex = obs_get_main_texture();
-	enum gs_color_format main_format = main_tex ? gs_texture_get_color_format(main_tex) : GS_BGRA;
-	if (main_format != GS_BGRA && main_format != GS_RGBA) {
+	enum gs_color_format main_format = main_tex ? gs_texture_get_color_format(main_tex)
+						    : (is_high_precision(ovi.output_format) ? GS_RGBA16F : GS_BGRA);
+	if (main_format == GS_RGBA16F) {
+		vb.hdr = true;
+	} else if (main_format == GS_BGRA || main_format == GS_RGBA) {
+		vb.hdr = false;
+	} else {
 		result = CB_VIDEO_UNSUPPORTED_CANVAS;
 		goto done;
 	}
@@ -449,7 +486,16 @@ enum cb_video_result cb_video_arm(const struct cb_settings *settings)
 	vb.have_first = false;
 
 	for (size_t i = 0; i < vb.slot_count; i++) {
-		if (!gs_texture_create_nv12(&vb.slots[i].y, &vb.slots[i].uv, vb.width, vb.height, GS_RENDER_TARGET)) {
+		struct slot *slot = &vb.slots[i];
+		bool ok;
+		if (vb.hdr) {
+			slot->y = gs_texture_create(vb.width, vb.height, GS_R16F, 1, NULL, GS_RENDER_TARGET);
+			slot->uv = gs_texture_create(vb.width / 2, vb.height / 2, GS_RG16F, 1, NULL, GS_RENDER_TARGET);
+			ok = slot->y && slot->uv;
+		} else {
+			ok = gs_texture_create_nv12(&slot->y, &slot->uv, vb.width, vb.height, GS_RENDER_TARGET);
+		}
+		if (!ok) {
 			obs_log(LOG_WARNING, "GPU buffer allocation failed at frame %zu of %zu", i, vb.slot_count);
 			result = CB_VIDEO_NO_GPU_MEMORY;
 			goto done;
@@ -457,14 +503,15 @@ enum cb_video_result cb_video_arm(const struct cb_settings *settings)
 	}
 
 	for (int i = 0; i <= BLUR_LEVELS; i++)
-		vb.blur[i] = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+		vb.blur[i] = gs_texrender_create(vb.hdr ? GS_RGBA16F : GS_RGBA, GS_ZS_NONE);
 
 	set_up_picture(&vb.fill, fill_kind(settings->fill_mode), settings->fill_colour, settings->fill_image);
 	set_up_picture(&vb.censor, censor_kind(settings->censor_mode), settings->censor_colour, settings->censor_image);
 
 	vb.active = true;
-	obs_log(LOG_INFO, "Video buffer: %zu frames at %ux%u (about %llu MB of GPU memory)", vb.slot_count, vb.width,
-		vb.height, (unsigned long long)((uint64_t)vb.width * vb.height * 3 / 2 * vb.slot_count / 1000000));
+	obs_log(LOG_INFO, "Video buffer: %zu %s frames at %ux%u (about %llu MB of GPU memory)", vb.slot_count,
+		vb.hdr ? "half-float" : "NV12", vb.width, vb.height,
+		(unsigned long long)(frame_bytes(vb.width, vb.height, vb.hdr) * vb.slot_count / 1000000));
 
 done:
 	if (result != CB_VIDEO_OK)

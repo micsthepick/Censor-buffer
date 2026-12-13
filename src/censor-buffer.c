@@ -11,6 +11,7 @@
 #include <obs-module.h>
 #include <plugin-support.h>
 #include <util/platform.h>
+#include <util/dstr.h>
 #include <util/threading.h>
 
 #include <stdint.h>
@@ -54,6 +55,7 @@ static struct {
 	struct cb_settings settings; /* locked while armed */
 	bool refused;                /* this session started with Stream Delay on, so it stays unarmed */
 	bool unsupported_warned;
+	bool other_canvas_warned;
 	void *tick_timer;
 	bool stopping;
 	uint32_t stop_generation; /* bumped to cancel a pending stop */
@@ -137,7 +139,7 @@ static bool arm(void)
 			warn("CensorBuffer.Warning.NoGpuMemory");
 			break;
 		case CB_VIDEO_UNSUPPORTED_CANVAS:
-			obs_log(LOG_WARNING, "Not arming: canvas is 10-bit/HDR or has an odd width or height");
+			obs_log(LOG_WARNING, "Not arming: canvas has an odd width or height, or an unexpected format");
 			warn("CensorBuffer.Warning.UnsupportedCanvas");
 			break;
 		default:
@@ -233,6 +235,7 @@ static void output_starting(enum output_kind kind, bool confirmed)
 
 	cb.refused = false;
 	cb.unsupported_warned = false;
+	cb.other_canvas_warned = false;
 	if (!cb.tick_timer)
 		cb.tick_timer = cb_ui_timer_start(1000, tick, NULL);
 
@@ -279,6 +282,68 @@ static void output_stopped(enum output_kind kind)
 	disarm();
 }
 
+/*
+ * Outputs on another canvas (Aitum Vertical, Enhanced Broadcasting's extra canvas, the virtual camera in Scene or
+ * Source mode) aren't delayed, but every canvas shares OBS's audio, which is. Each video encoder's parent video is
+ * the canvas it draws from: Enhanced Broadcasting's scaled encoders have the main canvas as parent and reuse its
+ * delayed picture, so they don't count. Raw outputs such as the virtual camera have no encoders, so their own
+ * video is checked instead.
+ */
+static bool find_other_canvas(void *param, obs_output_t *output)
+{
+	if (!obs_output_active(output))
+		return true;
+
+	video_t *main_video = obs_get_video();
+	bool has_encoder = false;
+	bool other = false;
+
+	for (size_t i = 0; i < MAX_OUTPUT_VIDEO_ENCODERS; i++) {
+		obs_encoder_t *encoder = obs_output_get_video_encoder2(output, i);
+		if (!encoder)
+			continue;
+		has_encoder = true;
+		video_t *video = obs_encoder_parent_video(encoder);
+		if (video && video != main_video)
+			other = true;
+	}
+	if (!has_encoder) {
+		video_t *video = obs_output_video(output);
+		if (video && video != main_video)
+			other = true;
+	}
+
+	if (other) {
+		dstr_copy(param, obs_output_get_name(output));
+		return false;
+	}
+	return true;
+}
+
+static void check_other_canvases(void)
+{
+	if (!os_atomic_load_bool(&cb.armed) || cb.other_canvas_warned)
+		return;
+
+	struct dstr name = {0};
+	obs_enum_outputs(find_other_canvas, &name);
+	if (name.len) {
+		cb.other_canvas_warned = true;
+		obs_log(LOG_WARNING, "Output '%s' uses another canvas: its picture isn't delayed but its audio is",
+			name.array);
+
+		struct dstr text = {0};
+		dstr_copy(&text, obs_module_text("CensorBuffer.Warning.OtherCanvas"));
+		dstr_replace(&text, "%1", name.array);
+		char seconds[32];
+		snprintf(seconds, sizeof(seconds), "%g", cb.settings.delay_ms / 1000.0);
+		dstr_replace(&text, "%2", seconds);
+		cb_ui_warning(obs_module_text("CensorBuffer.Warning.Title"), text.array);
+		dstr_free(&text);
+	}
+	dstr_free(&name);
+}
+
 static void tick(void *data)
 {
 	(void)data;
@@ -299,6 +364,7 @@ static void tick(void *data)
 
 	check_stream_delay_while_live();
 	cb_audio_watch_outputs();
+	check_other_canvases();
 }
 
 /* ------------------------------------------------------------------------- */
