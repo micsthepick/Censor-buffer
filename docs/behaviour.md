@@ -1,0 +1,141 @@
+# Censor Buffer — behaviour
+
+> **Status:** design. This describes how the plugin is intended to behave; it is not implemented yet.
+
+The censor buffer holds your program output back by a fixed number of seconds before it reaches your
+stream, recording and other outputs. If something happens that shouldn't air, you press the censor
+hotkey and the buffered picture is replaced before anyone sees it, without stopping the broadcast.
+
+## What is delayed
+
+The censor buffer delays OBS's **main canvas**, so it applies to every output that uses it:
+
+| Output | Delayed? |
+|---|---|
+| Stream | Yes |
+| Recording | Yes |
+| Replay buffer | Yes |
+| Virtual camera (Program) | Yes |
+| Virtual camera (Scene or Source) | No — see [Other canvases](#other-canvases) |
+| Vertical or extra canvases (e.g. Aitum Vertical, Enhanced Broadcasting's extra canvas) | No — see [Other canvases](#other-canvases) |
+
+There is no option for an undelayed recording: recordings contain exactly what aired, censored
+sections included.
+
+## Arming
+
+The censor buffer **arms when the first output starts** and **disarms when the last output stops**.
+
+- When it arms, nothing is old enough to air yet, so for the length of the delay your outputs show a
+  fill picture with silence. The fill is configurable:
+  - a **solid colour** (black by default) or an **image** from a file path; or
+  - the **first frame, frozen** or **blurred** (optional). That frame airs as soon as the output
+    starts, so it is **not protected by the delay**. It suits streams that start on a "Going live"
+    screen.
+- If an output is already running when you start another (for example, you start recording, then
+  streaming), the new output joins the delayed program straight away with no gap.
+- When it disarms, the GPU buffer is freed and your audio sync offsets are restored.
+- The delay length can't be changed while any output is running.
+
+## Censoring
+
+- Pressing the censor hotkey censors **the whole buffer**: everything that hasn't aired yet.
+- There is no cooldown. Holding the hotkey, or pressing it again, also censors whatever has entered
+  the buffer since.
+- There is no uncensoring. Once censored, a section airs censored.
+- The censored picture is configurable: a **solid colour** (black by default), a **static image**
+  (chosen by file path; falls back to the solid colour if the file is missing), or a **blur** of the
+  original picture. A light blur may still leave text or faces readable.
+
+### Audio is delayed, not censored
+
+Audio is delayed by exactly the same amount as the picture, but it **cannot be censored**. During a
+censored section, the original audio still airs over the censored picture.
+
+## Audio
+
+- Audio is delayed by adding the delay to every audio source's **Sync Offset**. While the censor
+  buffer is armed, *Advanced Audio Properties* shows your offsets plus the delay; your original
+  offsets are restored when it disarms, and after a crash on the next launch.
+- **Audio monitoring is not delayed.** You hear your sources live.
+  - Known limitation (Windows): monitoring of sources that also have their own video (media
+    sources, capture cards with audio) may go silent when the delay is between 75 ms and 5 s.
+- Because every canvas shares OBS's audio, other canvases get delayed audio too. See
+  [Other canvases](#other-canvases).
+
+## Stopping
+
+- **Stop after delay** (dock button or hotkey) follows the same pattern as OBS's own Stream Delay:
+  1. The moment you press it is marked as the stop point.
+  2. Your outputs keep running so everything already in the buffer still airs, with a countdown in
+     the dock.
+  3. When the last moment before the stop point has aired, the plugin stops **all** delayed outputs:
+     stream, recording, replay buffer and virtual camera.
+  - There is no cancel once it has started (OBS's Stream Delay doesn't offer one either).
+- OBS's normal **Stop** buttons stop immediately, like OBS's *Force Stop Streaming*: whatever is
+  still in the buffer (the last few seconds) never airs or gets recorded.
+- Difference from OBS's Stream Delay: with Stream Delay, a recording started by *Record when
+  streaming* stops straight away while the stream counts down, because Stream Delay doesn't delay
+  recordings. Here the recording is delayed too, so it waits and stops with everything else.
+
+## Preview and studio mode
+
+- **Normal mode:** the preview shows the delayed picture, which is what's airing. The censor buffer
+  dock shows what's live and what's about to air.
+- **Studio mode:** *Program* shows the delayed picture; *Preview* stays live.
+
+## OBS's Stream Delay
+
+OBS's built-in Stream Delay (*Settings → Advanced*) can't be censored, and stacking it with the
+censor buffer only adds confusion, so the two aren't supported together:
+
+- The censor buffer **won't arm** while Stream Delay is on, and tells you why.
+- If Stream Delay is turned on while nothing is live, the censor buffer disarms with a warning when
+  the next output starts.
+- If Stream Delay is turned on while something is already live, the censor buffer shows an
+  *Unsupported configuration* warning but **stays armed**, so nothing skips. If you then start
+  streaming, both delays apply and only the censor buffer can be censored.
+
+## Replay buffer
+
+The replay buffer records the delayed program, so it never contains censored content. Saved replays
+end at what was airing, which is the delay length behind real time.
+
+## Captions
+
+Captions are **not delayed or censored**. Caption text is attached when it is sent, so it arrives
+ahead of the delayed picture and can reveal censored speech. (OBS's own Stream Delay doesn't delay
+captions either.)
+
+## Other canvases
+
+The censor buffer delays the main canvas only. Other canvases — Aitum Vertical, Enhanced
+Broadcasting's extra canvas, or the virtual camera in Scene or Source mode — are **not delayed**,
+but their **audio is**, so their outputs will be out of sync by the delay length. The plugin warns
+when another canvas is active. Support for other canvases may come later.
+
+## Enhanced Broadcasting
+
+Enhanced Broadcasting (multitrack video) is delayed along with the main canvas. Known limitation: if
+your canvas uses 10-bit or HDR colour while a track uses standard 8-bit colour (or the other way
+round), that track may air undelayed.
+
+## Memory
+
+The buffer is kept in GPU memory, at your canvas resolution (not your output resolution), stored as
+8-bit NV12. Approximate size at 60 fps:
+
+| Canvas | 2 s | 5 s | 10 s |
+|---|---|---|---|
+| 1920×1080 | 0.37 GB | 0.93 GB | 1.87 GB |
+| 2560×1440 | 0.66 GB | 1.66 GB | 3.32 GB |
+
+If the buffer can't be allocated on the GPU, the censor buffer won't arm and asks you to shorten the
+delay, lower your canvas resolution or close other programs using the GPU. There is no fallback to
+system memory.
+
+## Settings
+
+- Settings are stored **per profile**.
+- Triggers are OBS hotkeys. On Linux under Wayland, OBS hotkeys only work while OBS is focused; an
+  obs-websocket request is planned so you can bind a desktop shortcut instead.
