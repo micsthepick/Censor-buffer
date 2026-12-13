@@ -1,0 +1,442 @@
+#include "censor-buffer.h"
+#include "controls.h"
+#include "hotkeys.h"
+#include "settings.h"
+#include "ui-helpers.h"
+#include "video-buffer.h"
+
+#include <obs-frontend-api.h>
+#include <obs-module.h>
+#include <plugin-support.h>
+#include <util/platform.h>
+#include <util/threading.h>
+
+#include <stdint.h>
+
+/*
+ * Arming follows the frontend's outputs: the censor buffer arms when the first one starts and disarms when the
+ * last one stops. Everything in this file except the "any thread" functions runs on the UI thread, where
+ * frontend events and Qt timers are delivered.
+ */
+
+enum output_kind {
+	OUTPUT_STREAM,
+	OUTPUT_RECORDING,
+	OUTPUT_REPLAY_BUFFER,
+	OUTPUT_VIRTUALCAM,
+	OUTPUT_KINDS,
+};
+
+static const char *const output_names[OUTPUT_KINDS] = {"stream", "recording", "replay buffer", "virtual camera"};
+
+#define SEC_NS 1000000000ULL
+
+/*
+ * When a start fails straight away, OBS emits a STARTING event but no STOPPED event. An output still marked as
+ * starting after this long, and not active, is treated as stopped. Streams get longer because connecting can
+ * take a while before the output becomes active.
+ */
+static const uint64_t start_grace_ns[OUTPUT_KINDS] = {60 * SEC_NS, 10 * SEC_NS, 10 * SEC_NS, 10 * SEC_NS};
+
+/* Stop after delay waits this much longer than the delay, so the last buffered frame has aired. */
+#define STOP_MARGIN_MS 200
+
+struct output_state {
+	bool live;
+	uint64_t starting_since; /* 0 once the output is confirmed started */
+};
+
+static struct {
+	/* UI thread only. */
+	struct output_state outputs[OUTPUT_KINDS];
+	struct cb_settings settings; /* locked while armed */
+	bool refused;                /* this session started with Stream Delay on, so it stays unarmed */
+	bool unsupported_warned;
+	void *tick_timer;
+	bool stopping;
+	uint32_t stop_generation; /* bumped to cancel a pending stop */
+	uint64_t stop_at_ns;
+
+	/* Any thread. */
+	volatile bool armed;
+	pthread_mutex_t censor_mutex;
+	uint64_t censor_until_ns; /* content captured at or before this airs censored; 0 for none */
+} cb;
+
+/* ------------------------------------------------------------------------- */
+/* Censoring (any thread)                                                     */
+
+static void reset_censor(void)
+{
+	pthread_mutex_lock(&cb.censor_mutex);
+	cb.censor_until_ns = 0;
+	pthread_mutex_unlock(&cb.censor_mutex);
+}
+
+bool cb_is_armed(void)
+{
+	return os_atomic_load_bool(&cb.armed);
+}
+
+void cb_censor_press(void)
+{
+	if (!cb_is_armed())
+		return;
+
+	/* Everything captured up to now that hasn't aired yet airs censored. Each press moves this point forward. */
+	uint64_t now = os_gettime_ns();
+	pthread_mutex_lock(&cb.censor_mutex);
+	cb.censor_until_ns = now;
+	pthread_mutex_unlock(&cb.censor_mutex);
+
+	obs_log(LOG_INFO, "Censoring the buffer");
+}
+
+bool cb_is_censored(uint64_t capture_ns)
+{
+	bool censored;
+
+	pthread_mutex_lock(&cb.censor_mutex);
+	censored = cb.censor_until_ns && capture_ns <= cb.censor_until_ns;
+	pthread_mutex_unlock(&cb.censor_mutex);
+	return censored;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Arming                                                                     */
+
+static void warn(const char *lookup)
+{
+	cb_ui_warning(obs_module_text("CensorBuffer.Warning.Title"), obs_module_text(lookup));
+}
+
+static bool arm(void)
+{
+	cb_settings_free(&cb.settings);
+	cb_settings_load(&cb.settings);
+	reset_censor();
+
+	enum cb_video_result video = cb_video_arm(&cb.settings);
+	if (video != CB_VIDEO_OK) {
+		switch (video) {
+		case CB_VIDEO_NO_GPU_MEMORY:
+			obs_log(LOG_WARNING, "Not arming: not enough GPU memory for a %u ms buffer",
+				cb.settings.delay_ms);
+			warn("CensorBuffer.Warning.NoGpuMemory");
+			break;
+		case CB_VIDEO_UNSUPPORTED_CANVAS:
+			obs_log(LOG_WARNING, "Not arming: canvas is 10-bit/HDR or has an odd width or height");
+			warn("CensorBuffer.Warning.UnsupportedCanvas");
+			break;
+		default:
+			obs_log(LOG_ERROR, "Not arming: couldn't load the censor buffer's shaders");
+			warn("CensorBuffer.Warning.EffectFailed");
+			break;
+		}
+		return false;
+	}
+
+	/* TODO: connect the audio delay here. */
+
+	os_atomic_set_bool(&cb.armed, true);
+	obs_log(LOG_INFO, "Armed with a %u ms delay", cb.settings.delay_ms);
+	return true;
+}
+
+static void disarm(void)
+{
+	if (!os_atomic_load_bool(&cb.armed))
+		return;
+
+	os_atomic_set_bool(&cb.armed, false);
+
+	/* TODO: disconnect the audio delay here. */
+	cb_video_disarm();
+
+	reset_censor();
+	cb.stopping = false;
+	cb.stop_generation++;
+	obs_log(LOG_INFO, "Disarmed");
+}
+
+static bool any_live(void)
+{
+	for (int i = 0; i < OUTPUT_KINDS; i++) {
+		if (cb.outputs[i].live)
+			return true;
+	}
+	return false;
+}
+
+static bool frontend_active(enum output_kind kind)
+{
+	switch (kind) {
+	case OUTPUT_STREAM:
+		return obs_frontend_streaming_active();
+	case OUTPUT_RECORDING:
+		return obs_frontend_recording_active();
+	case OUTPUT_REPLAY_BUFFER:
+		return obs_frontend_replay_buffer_active();
+	case OUTPUT_VIRTUALCAM:
+		return obs_frontend_virtualcam_active();
+	default:
+		return false;
+	}
+}
+
+static void tick(void *data);
+
+static void check_stream_delay_while_live(void)
+{
+	if (!os_atomic_load_bool(&cb.armed))
+		return;
+
+	if (!cb_stream_delay_enabled()) {
+		cb.unsupported_warned = false;
+		return;
+	}
+	if (!cb.unsupported_warned) {
+		/* Disarming now would make live outputs skip, so stay armed and warn. */
+		cb.unsupported_warned = true;
+		obs_log(LOG_WARNING, "OBS Stream Delay was turned on while live: unsupported configuration");
+		warn("CensorBuffer.Warning.Unsupported");
+	}
+}
+
+static void output_starting(enum output_kind kind, bool confirmed)
+{
+	bool first = !any_live();
+
+	cb.outputs[kind].live = true;
+	cb.outputs[kind].starting_since = confirmed ? 0 : os_gettime_ns();
+
+	if (!first) {
+		check_stream_delay_while_live();
+		return;
+	}
+
+	cb.refused = false;
+	cb.unsupported_warned = false;
+	if (!cb.tick_timer)
+		cb.tick_timer = cb_ui_timer_start(1000, tick, NULL);
+
+	if (cb_stream_delay_enabled()) {
+		cb.refused = true;
+		obs_log(LOG_WARNING, "Not arming: OBS Stream Delay is on (%s starting)", output_names[kind]);
+		warn("CensorBuffer.Warning.StreamDelayRefused");
+		return;
+	}
+
+	obs_log(LOG_INFO, "Arming: %s starting", output_names[kind]);
+	if (!arm())
+		cb.refused = true; /* stays off until all outputs stop, like the Stream Delay case */
+}
+
+static void output_started(enum output_kind kind)
+{
+	if (!cb.outputs[kind].live) {
+		/* Missed the STARTING event; arm now rather than not at all. */
+		output_starting(kind, true);
+		return;
+	}
+	cb.outputs[kind].starting_since = 0;
+}
+
+static void output_stopped(enum output_kind kind)
+{
+	if (!cb.outputs[kind].live)
+		return;
+
+	cb.outputs[kind].live = false;
+	cb.outputs[kind].starting_since = 0;
+
+	if (any_live())
+		return;
+
+	obs_log(LOG_INFO, "Last output stopped (%s)", output_names[kind]);
+	cb_ui_timer_stop(cb.tick_timer);
+	cb.tick_timer = NULL;
+	cb.refused = false;
+	disarm();
+}
+
+static void tick(void *data)
+{
+	(void)data;
+	uint64_t now = os_gettime_ns();
+
+	for (int i = 0; i < OUTPUT_KINDS; i++) {
+		struct output_state *o = &cb.outputs[i];
+		if (!o->live || !o->starting_since || now - o->starting_since < start_grace_ns[i])
+			continue;
+
+		if (frontend_active((enum output_kind)i)) {
+			o->starting_since = 0;
+		} else {
+			obs_log(LOG_INFO, "The %s never started; treating it as stopped", output_names[i]);
+			output_stopped((enum output_kind)i);
+		}
+	}
+
+	check_stream_delay_while_live();
+}
+
+/* ------------------------------------------------------------------------- */
+/* Stop after delay                                                           */
+
+static void finish_stop(void *data)
+{
+	uint32_t generation = (uint32_t)(uintptr_t)data;
+	if (!cb.stopping || generation != cb.stop_generation)
+		return;
+
+	cb.stopping = false;
+	obs_log(LOG_INFO, "Stop after delay: stopping all outputs");
+
+	if (obs_frontend_streaming_active())
+		obs_frontend_streaming_stop();
+	if (obs_frontend_recording_active())
+		obs_frontend_recording_stop();
+	if (obs_frontend_replay_buffer_active())
+		obs_frontend_replay_buffer_stop();
+	if (obs_frontend_virtualcam_active())
+		obs_frontend_stop_virtualcam();
+}
+
+static void begin_stop(void *data)
+{
+	(void)data;
+
+	if (!os_atomic_load_bool(&cb.armed)) {
+		obs_log(LOG_INFO, "Stop after delay ignored: not armed");
+		return;
+	}
+	if (cb.stopping)
+		return; /* already counting down; like OBS's Stream Delay, there's no cancel or restart */
+
+	cb.stopping = true;
+	cb.stop_generation++;
+	cb.stop_at_ns = os_gettime_ns() + (uint64_t)(cb.settings.delay_ms + STOP_MARGIN_MS) * 1000000ULL;
+	obs_log(LOG_INFO, "Stop after delay: stopping in %u ms", cb.settings.delay_ms);
+	cb_ui_call_later((int)cb.settings.delay_ms + STOP_MARGIN_MS, finish_stop,
+			 (void *)(uintptr_t)cb.stop_generation);
+}
+
+int64_t cb_stop_remaining_ms(void)
+{
+	if (!cb.stopping)
+		return -1;
+	uint64_t now = os_gettime_ns();
+	return now >= cb.stop_at_ns ? 0 : (int64_t)((cb.stop_at_ns - now) / 1000000ULL);
+}
+
+void cb_request_stop_after_delay(void)
+{
+	obs_queue_task(OBS_TASK_UI, begin_stop, NULL, false);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Frontend events                                                            */
+
+static void shut_down(void)
+{
+	cb_controls_remove();
+	cb_hotkeys_save();
+	cb_hotkeys_unregister();
+
+	cb_ui_timer_stop(cb.tick_timer);
+	cb.tick_timer = NULL;
+	for (int i = 0; i < OUTPUT_KINDS; i++)
+		cb.outputs[i] = (struct output_state){0};
+	disarm();
+	cb_settings_free(&cb.settings);
+}
+
+static void on_event(enum obs_frontend_event event, void *data)
+{
+	(void)data;
+
+	switch (event) {
+	case OBS_FRONTEND_EVENT_STREAMING_STARTING:
+		output_starting(OUTPUT_STREAM, false);
+		break;
+	case OBS_FRONTEND_EVENT_STREAMING_STARTED:
+		output_started(OUTPUT_STREAM);
+		break;
+	case OBS_FRONTEND_EVENT_STREAMING_STOPPED:
+		output_stopped(OUTPUT_STREAM);
+		break;
+
+	case OBS_FRONTEND_EVENT_RECORDING_STARTING:
+		output_starting(OUTPUT_RECORDING, false);
+		break;
+	case OBS_FRONTEND_EVENT_RECORDING_STARTED:
+		output_started(OUTPUT_RECORDING);
+		break;
+	case OBS_FRONTEND_EVENT_RECORDING_STOPPED:
+		output_stopped(OUTPUT_RECORDING);
+		break;
+
+	case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTING:
+		output_starting(OUTPUT_REPLAY_BUFFER, false);
+		break;
+	case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTED:
+		output_started(OUTPUT_REPLAY_BUFFER);
+		break;
+	case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STOPPED:
+		output_stopped(OUTPUT_REPLAY_BUFFER);
+		break;
+
+	/* The virtual camera has no STARTING event. */
+	case OBS_FRONTEND_EVENT_VIRTUALCAM_STARTED:
+		output_starting(OUTPUT_VIRTUALCAM, true);
+		break;
+	case OBS_FRONTEND_EVENT_VIRTUALCAM_STOPPED:
+		output_stopped(OUTPUT_VIRTUALCAM);
+		break;
+
+	case OBS_FRONTEND_EVENT_FINISHED_LOADING:
+		cb_settings_set_defaults();
+		cb_hotkeys_load();
+		cb_controls_add();
+		break;
+	case OBS_FRONTEND_EVENT_PROFILE_CHANGING:
+		cb_hotkeys_profile_changing();
+		break;
+	case OBS_FRONTEND_EVENT_PROFILE_CHANGED:
+		cb_settings_set_defaults();
+		cb_hotkeys_load();
+		check_stream_delay_while_live();
+		break;
+
+	case OBS_FRONTEND_EVENT_EXIT:
+		shut_down();
+		break;
+
+	default:
+		break;
+	}
+}
+
+static void on_save(obs_data_t *save_data, bool saving, void *data)
+{
+	(void)save_data;
+	(void)data;
+	if (saving)
+		cb_hotkeys_save();
+}
+
+void cb_load(void)
+{
+	pthread_mutex_init(&cb.censor_mutex, NULL);
+	cb_hotkeys_register();
+	obs_frontend_add_event_callback(on_event, NULL);
+	obs_frontend_add_save_callback(on_save, NULL);
+}
+
+void cb_unload(void)
+{
+	obs_frontend_remove_save_callback(on_save, NULL);
+	obs_frontend_remove_event_callback(on_event, NULL);
+	pthread_mutex_destroy(&cb.censor_mutex);
+}

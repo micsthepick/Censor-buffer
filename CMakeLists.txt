@@ -39,6 +39,16 @@ if(ENABLE_QT)
   endif()
 endif()
 
-target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/plugin-main.c)
+target_sources(
+  ${CMAKE_PROJECT_NAME}
+  PRIVATE
+    src/plugin-main.c
+    src/censor-buffer.c
+    src/hotkeys.c
+    src/settings.c
+    src/video-buffer.c
+    src/controls.cpp
+    src/ui-helpers.cpp
+)
 
 set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})

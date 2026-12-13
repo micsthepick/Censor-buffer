@@ -1,0 +1,486 @@
+#include "video-buffer.h"
+#include "censor-buffer.h"
+
+#include <graphics/image-file.h>
+#include <obs-module.h>
+#include <plugin-support.h>
+#include <util/bmem.h>
+
+#include <math.h>
+#include <string.h>
+
+/*
+ * Delays OBS's main canvas on the GPU.
+ *
+ * After OBS renders the main canvas each frame, the render hook stores the frame in a ring of NV12 textures,
+ * tagged with OBS's frame time, then overwrites the canvas with the newest stored frame that is at least the delay
+ * old. Matching frames by time, not by count, keeps the picture exactly as late as the audio, even when OBS
+ * drops or lags frames.
+ *
+ * Everything the render hook reads is set up or torn down inside obs_enter_graphics(), which the graphics thread
+ * also holds while rendering, so the hook never sees a half-built buffer. The hook itself is added after arming
+ * and removed before disarming, outside the graphics lock: OBS holds its callback lock inside the graphics lock
+ * while rendering, so taking them the other way round could deadlock.
+ */
+
+#define BLUR_LEVELS 5 /* halvings: a 1920-wide canvas blurs at 60 px wide */
+
+struct slot {
+	gs_texture_t *y;
+	gs_texture_t *uv;
+	uint64_t time; /* OBS frame time; 0 for empty */
+};
+
+struct picture {
+	enum { PICTURE_COLOUR, PICTURE_IMAGE, PICTURE_BLUR, PICTURE_FIRST_FRAME, PICTURE_FIRST_FRAME_BLUR } kind;
+	struct vec4 colour;
+	gs_image_file_ex_t image;
+	bool image_loaded;
+};
+
+static struct {
+	bool active;
+	uint32_t width;
+	uint32_t height;
+	uint64_t delay_ns;
+
+	struct slot *slots;
+	size_t slot_count;
+	size_t next;  /* slot written next */
+	size_t first; /* slot holding the first frame after arming */
+	bool have_first;
+
+	gs_effect_t *effect;
+	gs_eparam_t *p_image;
+	gs_eparam_t *p_plane_y;
+	gs_eparam_t *p_plane_uv;
+	gs_technique_t *t_encode_y;
+	gs_technique_t *t_encode_uv;
+	gs_technique_t *t_decode;
+	gs_technique_t *t_copy;
+
+	gs_texrender_t *blur[BLUR_LEVELS + 1];
+
+	struct picture fill;
+	struct picture censor;
+} vb;
+
+/* ------------------------------------------------------------------------- */
+/* Drawing helpers (graphics thread)                                         */
+
+static void run_technique(gs_technique_t *tech, uint32_t cx, uint32_t cy)
+{
+	size_t passes = gs_technique_begin(tech);
+	for (size_t i = 0; i < passes; i++) {
+		if (gs_technique_begin_pass(tech, i)) {
+			gs_draw_sprite(NULL, 0, cx, cy);
+			gs_technique_end_pass(tech);
+		}
+	}
+	gs_technique_end(tech);
+}
+
+static void set_target(gs_texture_t *tex, uint32_t cx, uint32_t cy)
+{
+	gs_set_render_target_with_color_space(tex, NULL, GS_CS_SRGB);
+	gs_set_viewport(0, 0, (int)cx, (int)cy);
+	gs_ortho(0.0f, (float)cx, 0.0f, (float)cy, -100.0f, 100.0f);
+}
+
+/* gs_technique_end() clears every effect parameter, so each technique needs its textures set again. */
+static void encode(gs_texture_t *source, struct slot *slot)
+{
+	set_target(slot->y, vb.width, vb.height);
+	gs_effect_set_texture(vb.p_image, source);
+	run_technique(vb.t_encode_y, vb.width, vb.height);
+
+	set_target(slot->uv, vb.width / 2, vb.height / 2);
+	gs_effect_set_texture(vb.p_image, source);
+	run_technique(vb.t_encode_uv, vb.width / 2, vb.height / 2);
+}
+
+static void decode(const struct slot *slot)
+{
+	gs_effect_set_texture(vb.p_plane_y, slot->y);
+	gs_effect_set_texture(vb.p_plane_uv, slot->uv);
+	run_technique(vb.t_decode, vb.width, vb.height);
+}
+
+static void copy_texture(gs_texture_t *tex, uint32_t cx, uint32_t cy)
+{
+	gs_effect_set_texture(vb.p_image, tex);
+	run_technique(vb.t_copy, cx, cy);
+}
+
+/* Draws a heavily blurred version of a stored frame onto the current target, by shrinking it in halves and
+ * growing it back. Each step samples between pixels, so it averages them instead of skipping any. */
+static void draw_blurred(const struct slot *slot, gs_texture_t *main_target, enum gs_color_space space)
+{
+	uint32_t cx[BLUR_LEVELS + 1], cy[BLUR_LEVELS + 1];
+	cx[0] = vb.width;
+	cy[0] = vb.height;
+	for (int i = 1; i <= BLUR_LEVELS; i++) {
+		cx[i] = cx[i - 1] / 2 ? cx[i - 1] / 2 : 1;
+		cy[i] = cy[i - 1] / 2 ? cy[i - 1] / 2 : 1;
+	}
+
+	for (int i = 0; i <= BLUR_LEVELS; i++)
+		gs_texrender_reset(vb.blur[i]);
+
+	if (gs_texrender_begin(vb.blur[0], cx[0], cy[0])) {
+		gs_ortho(0.0f, (float)cx[0], 0.0f, (float)cy[0], -100.0f, 100.0f);
+		decode(slot);
+		gs_texrender_end(vb.blur[0]);
+	}
+
+	/* Shrink: level i from level i - 1. */
+	for (int i = 1; i <= BLUR_LEVELS; i++) {
+		if (gs_texrender_begin(vb.blur[i], cx[i], cy[i])) {
+			gs_ortho(0.0f, (float)cx[i], 0.0f, (float)cy[i], -100.0f, 100.0f);
+			copy_texture(gs_texrender_get_texture(vb.blur[i - 1]), cx[i], cy[i]);
+			gs_texrender_end(vb.blur[i]);
+		}
+	}
+
+	/* Grow back: level i - 1 from level i, reusing the shrink textures. */
+	for (int i = BLUR_LEVELS; i > 1; i--) {
+		gs_texrender_reset(vb.blur[i - 1]);
+		if (gs_texrender_begin(vb.blur[i - 1], cx[i - 1], cy[i - 1])) {
+			gs_ortho(0.0f, (float)cx[i - 1], 0.0f, (float)cy[i - 1], -100.0f, 100.0f);
+			copy_texture(gs_texrender_get_texture(vb.blur[i]), cx[i - 1], cy[i - 1]);
+			gs_texrender_end(vb.blur[i - 1]);
+		}
+	}
+
+	gs_set_render_target_with_color_space(main_target, NULL, space);
+	gs_set_viewport(0, 0, (int)vb.width, (int)vb.height);
+	gs_ortho(0.0f, (float)vb.width, 0.0f, (float)vb.height, -100.0f, 100.0f);
+	copy_texture(gs_texrender_get_texture(vb.blur[1]), vb.width, vb.height);
+}
+
+/* Fits the image inside the canvas, keeping its shape, over the picture's colour. */
+static void draw_image(const struct picture *pic)
+{
+	gs_clear(GS_CLEAR_COLOR, &pic->colour, 1.0f, 0);
+
+	gs_texture_t *tex = pic->image.texture;
+	float iw = (float)pic->image.cx, ih = (float)pic->image.cy;
+	float scale = fminf((float)vb.width / iw, (float)vb.height / ih);
+	float w = iw * scale, h = ih * scale;
+
+	gs_enable_blending(true);
+	gs_blend_function(GS_BLEND_SRCALPHA, GS_BLEND_INVSRCALPHA);
+	gs_matrix_push();
+	gs_matrix_translate3f(((float)vb.width - w) / 2.0f, ((float)vb.height - h) / 2.0f, 0.0f);
+	gs_effect_set_texture(vb.p_image, tex);
+	size_t passes = gs_technique_begin(vb.t_copy);
+	for (size_t i = 0; i < passes; i++) {
+		if (gs_technique_begin_pass(vb.t_copy, i)) {
+			gs_draw_sprite(tex, 0, (uint32_t)w, (uint32_t)h);
+			gs_technique_end_pass(vb.t_copy);
+		}
+	}
+	gs_technique_end(vb.t_copy);
+	gs_matrix_pop();
+	gs_enable_blending(false);
+}
+
+static void draw_picture(const struct picture *pic, const struct slot *slot, gs_texture_t *main_target,
+			 enum gs_color_space space)
+{
+	switch (pic->kind) {
+	case PICTURE_IMAGE:
+		if (pic->image_loaded) {
+			draw_image(pic);
+			return;
+		}
+		break;
+	case PICTURE_BLUR:
+	case PICTURE_FIRST_FRAME_BLUR:
+		if (slot) {
+			draw_blurred(slot, main_target, space);
+			return;
+		}
+		break;
+	case PICTURE_FIRST_FRAME:
+		if (slot) {
+			decode(slot);
+			return;
+		}
+		break;
+	case PICTURE_COLOUR:
+		break;
+	}
+	gs_clear(GS_CLEAR_COLOR, &pic->colour, 1.0f, 0);
+}
+
+/* The newest stored frame at least the delay old, or NULL while the buffer is still filling. */
+static const struct slot *frame_to_air(uint64_t now)
+{
+	if (now < vb.delay_ns)
+		return NULL;
+	uint64_t due = now - vb.delay_ns;
+
+	const struct slot *best = NULL;
+	for (size_t i = 0; i < vb.slot_count; i++) {
+		const struct slot *s = &vb.slots[i];
+		if (s->time && s->time <= due && (!best || s->time > best->time))
+			best = s;
+	}
+	return best;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Render hook (graphics thread)                                             */
+
+static void on_rendered(void *data)
+{
+	(void)data;
+
+	if (!vb.active)
+		return;
+
+	/* The hook runs for every canvas's mix; only the main canvas is delayed. */
+	gs_texture_t *target = gs_get_render_target();
+	if (!target || target != obs_get_main_texture())
+		return;
+	if (gs_texture_get_width(target) != vb.width || gs_texture_get_height(target) != vb.height)
+		return;
+
+	uint64_t now = obs_get_video_frame_time();
+	enum gs_color_space space = gs_get_color_space();
+	gs_zstencil_t *zs = gs_get_zstencil_target();
+	bool srgb = gs_framebuffer_srgb_enabled();
+
+	gs_viewport_push();
+	gs_projection_push();
+	gs_matrix_push();
+	gs_matrix_identity();
+	gs_blend_state_push();
+	gs_enable_blending(false);
+	gs_enable_framebuffer_srgb(false);
+
+	/* Store this frame. */
+	struct slot *written = &vb.slots[vb.next];
+	encode(target, written);
+	written->time = now;
+	if (!vb.have_first) {
+		vb.first = vb.next;
+		vb.have_first = true;
+	}
+	vb.next = (vb.next + 1) % vb.slot_count;
+
+	/* Air the delayed frame, censored, or the fill picture while the buffer fills. */
+	gs_set_render_target_with_color_space(target, zs, space);
+	gs_set_viewport(0, 0, (int)vb.width, (int)vb.height);
+	gs_ortho(0.0f, (float)vb.width, 0.0f, (float)vb.height, -100.0f, 100.0f);
+
+	const struct slot *airing = frame_to_air(now);
+	if (!airing) {
+		/* The first frame's slot isn't overwritten until well after the buffer has filled. */
+		draw_picture(&vb.fill, &vb.slots[vb.first], target, space);
+	} else if (cb_is_censored(airing->time)) {
+		draw_picture(&vb.censor, airing, target, space);
+	} else {
+		decode(airing);
+	}
+
+	gs_set_render_target_with_color_space(target, zs, space);
+	gs_enable_framebuffer_srgb(srgb);
+	gs_blend_state_pop();
+	gs_matrix_pop();
+	gs_projection_pop();
+	gs_viewport_pop();
+}
+
+/* ------------------------------------------------------------------------- */
+/* Arming (UI thread)                                                        */
+
+static size_t slots_for(uint32_t delay_ms, const struct obs_video_info *ovi)
+{
+	/* Frames that fit in the delay, rounded up, plus a few spare so the due frame is never overwritten. */
+	uint64_t frames = ((uint64_t)delay_ms * ovi->fps_num + (uint64_t)ovi->fps_den * 1000 - 1) /
+			  ((uint64_t)ovi->fps_den * 1000);
+	return (size_t)frames + 3;
+}
+
+uint64_t cb_video_buffer_bytes(uint32_t delay_ms)
+{
+	struct obs_video_info ovi;
+	if (!obs_get_video_info(&ovi))
+		return 0;
+	uint64_t frame = (uint64_t)ovi.base_width * ovi.base_height * 3 / 2;
+	return frame * slots_for(delay_ms, &ovi);
+}
+
+static void colour_to_vec4(struct vec4 *out, uint32_t colour)
+{
+	/* Stored values are written as they are, so the colour stays in the canvas's encoded (sRGB) form. */
+	vec4_from_rgba(out, colour);
+}
+
+static void set_up_picture(struct picture *pic, int kind, uint32_t colour, const char *image_path)
+{
+	pic->kind = kind;
+	colour_to_vec4(&pic->colour, colour);
+	pic->image_loaded = false;
+
+	if (kind == PICTURE_IMAGE && image_path && *image_path) {
+		gs_image_file_ex_init(&pic->image, image_path, GS_IMAGE_ALPHA_STRAIGHT);
+		gs_image_file_ex_init_texture(&pic->image);
+		pic->image_loaded = pic->image.loaded && pic->image.texture && pic->image.cx && pic->image.cy;
+		if (!pic->image_loaded)
+			obs_log(LOG_WARNING, "Couldn't load image '%s'; using the colour instead", image_path);
+	}
+}
+
+static void free_picture(struct picture *pic)
+{
+	if (pic->kind == PICTURE_IMAGE)
+		gs_image_file_ex_free(&pic->image);
+	memset(pic, 0, sizeof(*pic));
+}
+
+/* Inside obs_enter_graphics(). */
+static void free_buffer(void)
+{
+	vb.active = false;
+
+	if (vb.slots) {
+		for (size_t i = 0; i < vb.slot_count; i++) {
+			gs_texture_destroy(vb.slots[i].y);
+			gs_texture_destroy(vb.slots[i].uv);
+		}
+		bfree(vb.slots);
+	}
+	vb.slots = NULL;
+	vb.slot_count = 0;
+
+	for (int i = 0; i <= BLUR_LEVELS; i++) {
+		gs_texrender_destroy(vb.blur[i]);
+		vb.blur[i] = NULL;
+	}
+
+	free_picture(&vb.fill);
+	free_picture(&vb.censor);
+
+	gs_effect_destroy(vb.effect);
+	vb.effect = NULL;
+}
+
+static bool load_effect(void)
+{
+	char *path = obs_module_file("effects/censor-buffer.effect");
+	vb.effect = path ? gs_effect_create_from_file(path, NULL) : NULL;
+	bfree(path);
+	if (!vb.effect)
+		return false;
+
+	vb.p_image = gs_effect_get_param_by_name(vb.effect, "image");
+	vb.p_plane_y = gs_effect_get_param_by_name(vb.effect, "plane_y");
+	vb.p_plane_uv = gs_effect_get_param_by_name(vb.effect, "plane_uv");
+	vb.t_encode_y = gs_effect_get_technique(vb.effect, "EncodeY");
+	vb.t_encode_uv = gs_effect_get_technique(vb.effect, "EncodeUV");
+	vb.t_decode = gs_effect_get_technique(vb.effect, "Decode");
+	vb.t_copy = gs_effect_get_technique(vb.effect, "Copy");
+	return vb.p_image && vb.p_plane_y && vb.p_plane_uv && vb.t_encode_y && vb.t_encode_uv && vb.t_decode &&
+	       vb.t_copy;
+}
+
+static int fill_kind(enum cb_fill_mode mode)
+{
+	switch (mode) {
+	case CB_FILL_IMAGE:
+		return PICTURE_IMAGE;
+	case CB_FILL_FIRST_FRAME:
+		return PICTURE_FIRST_FRAME;
+	case CB_FILL_FIRST_FRAME_BLUR:
+		return PICTURE_FIRST_FRAME_BLUR;
+	default:
+		return PICTURE_COLOUR;
+	}
+}
+
+static int censor_kind(enum cb_censor_mode mode)
+{
+	switch (mode) {
+	case CB_CENSOR_IMAGE:
+		return PICTURE_IMAGE;
+	case CB_CENSOR_BLUR:
+		return PICTURE_BLUR;
+	default:
+		return PICTURE_COLOUR;
+	}
+}
+
+enum cb_video_result cb_video_arm(const struct cb_settings *settings)
+{
+	struct obs_video_info ovi;
+	if (!obs_get_video_info(&ovi))
+		return CB_VIDEO_UNSUPPORTED_CANVAS;
+	if (ovi.base_width % 2 || ovi.base_height % 2)
+		return CB_VIDEO_UNSUPPORTED_CANVAS;
+
+	enum cb_video_result result = CB_VIDEO_OK;
+
+	obs_enter_graphics();
+	free_buffer();
+
+	/* NV12 storage is 8-bit. OBS renders 8-bit canvases to GS_BGRA, and 10-bit/HDR ones to GS_RGBA16F. */
+	gs_texture_t *main_tex = obs_get_main_texture();
+	enum gs_color_format main_format = main_tex ? gs_texture_get_color_format(main_tex) : GS_BGRA;
+	if (main_format != GS_BGRA && main_format != GS_RGBA) {
+		result = CB_VIDEO_UNSUPPORTED_CANVAS;
+		goto done;
+	}
+
+	if (!load_effect()) {
+		result = CB_VIDEO_EFFECT_FAILED;
+		goto done;
+	}
+
+	vb.width = ovi.base_width;
+	vb.height = ovi.base_height;
+	vb.delay_ns = (uint64_t)settings->delay_ms * 1000000ULL;
+	vb.slot_count = slots_for(settings->delay_ms, &ovi);
+	vb.slots = bzalloc(sizeof(struct slot) * vb.slot_count);
+	vb.next = 0;
+	vb.first = 0;
+	vb.have_first = false;
+
+	for (size_t i = 0; i < vb.slot_count; i++) {
+		if (!gs_texture_create_nv12(&vb.slots[i].y, &vb.slots[i].uv, vb.width, vb.height, GS_RENDER_TARGET)) {
+			obs_log(LOG_WARNING, "GPU buffer allocation failed at frame %zu of %zu", i, vb.slot_count);
+			result = CB_VIDEO_NO_GPU_MEMORY;
+			goto done;
+		}
+	}
+
+	for (int i = 0; i <= BLUR_LEVELS; i++)
+		vb.blur[i] = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+
+	set_up_picture(&vb.fill, fill_kind(settings->fill_mode), settings->fill_colour, settings->fill_image);
+	set_up_picture(&vb.censor, censor_kind(settings->censor_mode), settings->censor_colour, settings->censor_image);
+
+	vb.active = true;
+	obs_log(LOG_INFO, "Video buffer: %zu frames at %ux%u (about %llu MB of GPU memory)", vb.slot_count, vb.width,
+		vb.height, (unsigned long long)((uint64_t)vb.width * vb.height * 3 / 2 * vb.slot_count / 1000000));
+
+done:
+	if (result != CB_VIDEO_OK)
+		free_buffer();
+	obs_leave_graphics();
+
+	if (result == CB_VIDEO_OK)
+		obs_add_main_rendered_callback(on_rendered, NULL);
+	return result;
+}
+
+void cb_video_disarm(void)
+{
+	obs_remove_main_rendered_callback(on_rendered, NULL);
+
+	obs_enter_graphics();
+	free_buffer();
+	obs_leave_graphics();
+}
