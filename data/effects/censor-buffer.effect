@@ -1,3 +1,8 @@
+// Censor Buffer
+// Copyright (C) 2026 micsthepick <micsthepick@gmail.com>
+// Licensed under the GNU General Public License, version 2 or (at your option) any later version.
+// See the LICENSE file.
+//
 // Censor Buffer: stores program frames as Y and UV planes (full-range BT.709 maths) and reads them back.
 // 8-bit canvases use NV12 (8-bit planes, values clamped to 0..1). 10-bit and HDR canvases hold linear values
 // that can go above 1, so they use half-float planes and the *Float techniques, which don't clamp.
