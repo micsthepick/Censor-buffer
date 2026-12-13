@@ -43,8 +43,13 @@ with this program. If not, see <https://www.gnu.org/licenses/>
  *
  * An encoder that connects later is called before this callback, so the callback reconnects whenever an output
  * activates. To reconnect without missing or double-delaying a block, each buffer has two interchangeable
- * callbacks that only process a block they haven't seen: the spare one is connected (newest, so first) before the
- * old one is disconnected.
+ * connections that only process a block they haven't seen: the spare one is connected (newest, so first) before
+ * the old one is disconnected.
+ *
+ * libobs tells connections apart by callback and param together, and refuses a second connection with the same
+ * pair. The two connections share one callback and differ by param (each points at its own slot in `handles`).
+ * They must not differ only by callback: two functions with identical bodies can be merged into one address by
+ * the linker (MSVC's /OPT:ICF does this in release builds), and the spare connection would then be refused.
  */
 
 #define KINDS 2 /* 0: clamped buffer, 1: unclamped buffer */
@@ -57,7 +62,9 @@ struct mix_delay {
 	size_t pos;
 	float *ring[MAX_AV_PLANES];
 	uint64_t last_timestamp; /* audio thread only */
-	int connected;           /* which of the two callbacks is connected: 0, 1, or -1 for none */
+	int connected;           /* which of the two connections is live: 0, 1, or -1 for none */
+	/* Both point back at this struct; their addresses are the two connections' params. */
+	struct mix_delay *handles[2];
 };
 
 static struct {
@@ -115,47 +122,53 @@ static void delay_block(struct mix_delay *d, struct audio_data *data)
 	d->pos = (d->pos + frames) % d->frames;
 }
 
-static void callback_0(void *param, size_t mix_idx, struct audio_data *data)
+static void delay_callback(void *param, size_t mix_idx, struct audio_data *data)
 {
 	(void)mix_idx;
-	delay_block(param, data);
+	delay_block(*(struct mix_delay **)param, data);
 }
-
-static void callback_1(void *param, size_t mix_idx, struct audio_data *data)
-{
-	(void)mix_idx;
-	delay_block(param, data);
-}
-
-static audio_output_callback_t const callbacks[2] = {callback_0, callback_1};
 
 /* ------------------------------------------------------------------------- */
 /* Connecting (any thread, under ad.mutex)                                    */
 
-static void connect_delay(struct mix_delay *d, int which)
+static bool connect_delay(struct mix_delay *d, int which)
 {
 	struct audio_convert_info conversion = {0}; /* no conversion: get the shared mix buffer */
 	conversion.allow_clipping = d->unclamped;
-	obs_add_raw_audio_callback(d->mix, &conversion, callbacks[which], d);
+	/* audio_output_connect, unlike obs_add_raw_audio_callback, says whether it connected. */
+	return audio_output_connect(obs_get_audio(), d->mix, &conversion, delay_callback, &d->handles[which]);
 }
 
-/* Moves every callback to the front of its track's queue, ahead of encoders connected since. */
-static void reconnect_all(void)
+static void disconnect_delay(struct mix_delay *d, int which)
 {
+	obs_remove_raw_audio_callback(d->mix, delay_callback, &d->handles[which]);
+}
+
+/* Moves every connection to the front of its track's queue, ahead of encoders connected since. Returns false if
+ * any couldn't be connected; that track keeps its previous connection, if it had one. */
+static bool reconnect_all(void)
+{
+	bool ok = true;
 	pthread_mutex_lock(&ad.mutex);
 	if (ad.armed) {
 		for (size_t m = 0; m < MAX_AUDIO_MIXES; m++) {
 			for (size_t k = 0; k < KINDS; k++) {
 				struct mix_delay *d = &ad.delays[m][k];
 				int spare = d->connected == 0 ? 1 : 0;
-				connect_delay(d, spare);
+				if (!connect_delay(d, spare)) {
+					obs_log(LOG_WARNING, "Couldn't connect the audio delay to track %zu (%s)",
+						m + 1, d->unclamped ? "unclamped" : "clamped");
+					ok = false;
+					continue;
+				}
 				if (d->connected >= 0)
-					obs_remove_raw_audio_callback(d->mix, callbacks[d->connected], d);
+					disconnect_delay(d, d->connected);
 				d->connected = spare;
 			}
 		}
 	}
 	pthread_mutex_unlock(&ad.mutex);
+	return ok;
 }
 
 static void disconnect_all(void)
@@ -164,7 +177,7 @@ static void disconnect_all(void)
 		for (size_t k = 0; k < KINDS; k++) {
 			struct mix_delay *d = &ad.delays[m][k];
 			if (d->connected >= 0)
-				obs_remove_raw_audio_callback(d->mix, callbacks[d->connected], d);
+				disconnect_delay(d, d->connected);
 			d->connected = -1;
 		}
 	}
@@ -267,6 +280,8 @@ bool cb_audio_arm(const struct cb_settings *settings)
 			d->pos = 0;
 			d->last_timestamp = 0;
 			d->connected = -1;
+			d->handles[0] = d;
+			d->handles[1] = d;
 			for (size_t p = 0; p < planes; p++)
 				d->ring[p] = bzalloc(sizeof(float) * frames); /* starts as silence */
 		}
@@ -276,7 +291,11 @@ bool cb_audio_arm(const struct cb_settings *settings)
 	ad.armed = true;
 	pthread_mutex_unlock(&ad.mutex);
 
-	reconnect_all();
+	if (!reconnect_all()) {
+		obs_log(LOG_ERROR, "Couldn't connect the audio delay; audio can't be delayed");
+		cb_audio_disarm();
+		return false;
+	}
 	cb_audio_watch_outputs();
 
 	obs_log(LOG_INFO, "Audio delay: %zu samples on %d tracks, %zu channels (about %zu MB of memory)", frames,
