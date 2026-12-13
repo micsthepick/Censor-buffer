@@ -90,6 +90,29 @@ void cb_settings_free(struct cb_settings *s)
 	s->censor_image = NULL;
 }
 
+void cb_settings_save(const struct cb_settings *s)
+{
+	config_t *config = obs_frontend_get_profile_config();
+	if (!config)
+		return;
+
+	uint32_t delay = s->delay_ms;
+	if (delay < CB_DELAY_MIN_MS)
+		delay = CB_DELAY_MIN_MS;
+	if (delay > CB_DELAY_MAX_MS)
+		delay = CB_DELAY_MAX_MS;
+
+	config_set_uint(config, SECTION, "DelayMs", delay);
+	config_set_string(config, SECTION, "FillMode", fill_names[s->fill_mode]);
+	config_set_uint(config, SECTION, "FillColour", s->fill_colour);
+	config_set_string(config, SECTION, "FillImage", s->fill_image ? s->fill_image : "");
+	config_set_string(config, SECTION, "CensorMode", censor_names[s->censor_mode]);
+	config_set_uint(config, SECTION, "CensorColour", s->censor_colour);
+	config_set_string(config, SECTION, "CensorImage", s->censor_image ? s->censor_image : "");
+	config_set_bool(config, SECTION, "MuteAudio", s->mute_audio);
+	config_save_safe(config, "tmp", NULL);
+}
+
 bool cb_stream_delay_enabled(void)
 {
 	config_t *config = obs_frontend_get_profile_config();

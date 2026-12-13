@@ -142,6 +142,8 @@ system memory.
 
 ## Settings
 
-- Settings are stored **per profile**.
-- Triggers are OBS hotkeys. On Linux under Wayland, OBS hotkeys only work while OBS is focused; an
+- Settings are in *Tools → Censor Buffer* and are stored **per profile**.
+- While an output is running, changes other than the delay apply the next time the censor buffer
+  arms.
+- Triggers are OBS hotkeys and the **Censor** and **Stop after delay** buttons in the Controls dock. On Linux under Wayland, OBS hotkeys only work while OBS is focused; an
   obs-websocket request is planned so you can bind a desktop shortcut instead.

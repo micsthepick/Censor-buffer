@@ -3,6 +3,7 @@
 #include "controls.h"
 #include "hotkeys.h"
 #include "settings.h"
+#include "settings-dialog.h"
 #include "ui-helpers.h"
 #include "video-buffer.h"
 
@@ -449,6 +450,7 @@ void cb_load(void)
 {
 	pthread_mutex_init(&cb.censor_mutex, NULL);
 	cb_hotkeys_register();
+	cb_settings_dialog_register();
 	obs_frontend_add_event_callback(on_event, NULL);
 	obs_frontend_add_save_callback(on_save, NULL);
 }

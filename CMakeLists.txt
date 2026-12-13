@@ -49,6 +49,7 @@ target_sources(
     src/settings.c
     src/video-buffer.c
     src/controls.cpp
+    src/settings-dialog.cpp
     src/ui-helpers.cpp
 )
 

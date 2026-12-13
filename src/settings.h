@@ -44,6 +44,7 @@ struct cb_settings {
 void cb_settings_set_defaults(void);
 void cb_settings_load(struct cb_settings *out);
 void cb_settings_free(struct cb_settings *s);
+void cb_settings_save(const struct cb_settings *s);
 
 /* OBS's own Stream Delay (Settings → Advanced), from the current profile. */
 bool cb_stream_delay_enabled(void);
