@@ -4,7 +4,7 @@ An OBS plugin that delays your output so you can censor the delayed output retro
 
 ## How-to
 
-Configure the hotkey, the delay length, and what to censor with (a solid colour, an image from a path, or blur). You can also trigger from a webhook.
+Configure the hotkey, the delay length, and what to censor with (a solid colour, an image from a path, or blur). You can also trigger it from obs-websocket.
 
 What airs for the first part of a recording or stream (the length of the delay) is configurable too (a solid colour, the first frame frozen or blurred, or an image from a path).
 
