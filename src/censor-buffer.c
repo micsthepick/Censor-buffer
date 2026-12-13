@@ -1,4 +1,5 @@
 #include "censor-buffer.h"
+#include "audio-delay.h"
 #include "controls.h"
 #include "hotkeys.h"
 #include "settings.h"
@@ -92,6 +93,16 @@ void cb_censor_press(void)
 	obs_log(LOG_INFO, "Censoring the buffer");
 }
 
+uint64_t cb_censor_until(void)
+{
+	uint64_t until;
+
+	pthread_mutex_lock(&cb.censor_mutex);
+	until = cb.censor_until_ns;
+	pthread_mutex_unlock(&cb.censor_mutex);
+	return until;
+}
+
 bool cb_is_censored(uint64_t capture_ns)
 {
 	bool censored;
@@ -136,7 +147,11 @@ static bool arm(void)
 		return false;
 	}
 
-	/* TODO: connect the audio delay here. */
+	if (!cb_audio_arm(&cb.settings)) {
+		cb_video_disarm();
+		warn("CensorBuffer.Warning.AudioFailed");
+		return false;
+	}
 
 	os_atomic_set_bool(&cb.armed, true);
 	obs_log(LOG_INFO, "Armed with a %u ms delay", cb.settings.delay_ms);
@@ -150,7 +165,7 @@ static void disarm(void)
 
 	os_atomic_set_bool(&cb.armed, false);
 
-	/* TODO: disconnect the audio delay here. */
+	cb_audio_disarm();
 	cb_video_disarm();
 
 	reset_censor();
@@ -240,6 +255,9 @@ static void output_started(enum output_kind kind)
 		return;
 	}
 	cb.outputs[kind].starting_since = 0;
+
+	/* Some outputs (e.g. Enhanced Broadcasting's) are created as they start; make sure they're watched. */
+	cb_audio_watch_outputs();
 }
 
 static void output_stopped(enum output_kind kind)
@@ -279,6 +297,7 @@ static void tick(void *data)
 	}
 
 	check_stream_delay_while_live();
+	cb_audio_watch_outputs();
 }
 
 /* ------------------------------------------------------------------------- */

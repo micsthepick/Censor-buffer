@@ -20,6 +20,9 @@ void cb_censor_press(void);
 /* True if content captured at capture_ns (os_gettime_ns clock) must air censored. Any thread. */
 bool cb_is_censored(uint64_t capture_ns);
 
+/* Content captured at or before this time (os_gettime_ns clock) airs censored; 0 if nothing is. Any thread. */
+uint64_t cb_censor_until(void);
+
 /* Stop after delay, any thread: stops all delayed outputs once everything buffered has aired. */
 void cb_request_stop_after_delay(void);
 

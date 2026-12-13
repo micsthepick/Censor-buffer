@@ -44,6 +44,7 @@ target_sources(
   PRIVATE
     src/plugin-main.c
     src/censor-buffer.c
+    src/audio-delay.c
     src/hotkeys.c
     src/settings.c
     src/video-buffer.c
