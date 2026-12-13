@@ -145,5 +145,19 @@ system memory.
 - Settings are in *Tools → Censor Buffer* and are stored **per profile**.
 - While an output is running, changes other than the delay apply the next time the censor buffer
   arms.
-- Triggers are OBS hotkeys and the **Censor** and **Stop after delay** buttons in the Controls dock. On Linux under Wayland, OBS hotkeys only work while OBS is focused; an
-  obs-websocket request is planned so you can bind a desktop shortcut instead.
+- Triggers are OBS hotkeys, the **Censor** and **Stop after delay** buttons in the Controls dock, and
+  obs-websocket requests. On Linux under Wayland, OBS hotkeys only work while OBS is focused, so use
+  obs-websocket to bind a desktop shortcut instead.
+
+## obs-websocket requests
+
+Send `CallVendorRequest` with `vendorName` set to `censor-buffer` and one of these `requestType`
+values:
+
+| Request | What it does | Response data |
+|---|---|---|
+| `Censor` | Same as pressing Censor | `censored`: whether it censored; `error` if not armed |
+| `StopAfterDelay` | Same as pressing Stop after delay | `stopping`: whether it started; `error` if not armed |
+| `GetStatus` | Reports whether the censor buffer is armed | `armed` |
+
+Requests made while no output is running do nothing.

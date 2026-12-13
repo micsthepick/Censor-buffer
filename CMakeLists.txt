@@ -50,7 +50,11 @@ target_sources(
     src/video-buffer.c
     src/controls.cpp
     src/settings-dialog.cpp
+    src/websocket.c
     src/ui-helpers.cpp
 )
+
+# obs-websocket's API header, vendored because OBS's source archive doesn't include the submodule.
+target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE deps/obs-websocket-api)
 
 set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})

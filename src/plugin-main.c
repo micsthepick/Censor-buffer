@@ -20,6 +20,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <plugin-support.h>
 
 #include "censor-buffer.h"
+#include "websocket.h"
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
@@ -29,6 +30,12 @@ bool obs_module_load(void)
 	cb_load();
 	obs_log(LOG_INFO, "plugin loaded successfully (version %s)", PLUGIN_VERSION);
 	return true;
+}
+
+void obs_module_post_load(void)
+{
+	/* obs-websocket creates its vendor API while loading, so register once every module has loaded. */
+	cb_websocket_register();
 }
 
 void obs_module_unload(void)
