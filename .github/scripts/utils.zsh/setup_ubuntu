@@ -56,7 +56,7 @@ if (( ! (${skips[(Ie)all]} + ${skips[(Ie)deps]}) )) {
   } else {
     _qt_packages+=(
       qt6-base-dev${suffix}
-      libqt6svg6-dev${suffix}
+      qt6-svg-dev${suffix}
       qt6-base-private-dev${suffix}
     )
   }
