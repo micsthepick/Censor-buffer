@@ -33,6 +33,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <util/threading.h>
 
 #include <stdint.h>
+#include <string.h>
 
 /*
  * Arming follows the frontend's outputs: the censor buffer arms when the first one starts and disarms when the
@@ -79,22 +80,41 @@ static struct {
 	void *tick_timer;
 	bool stopping;
 	uint32_t stop_generation; /* bumped to cancel a pending stop */
-	uint64_t stop_at_ns;
 
-	/* Any thread. */
+	/* Any thread. The rest is under mutex, so status requests from other threads see a consistent picture. */
 	volatile bool armed;
-	pthread_mutex_t censor_mutex;
+	pthread_mutex_t mutex;
 	uint64_t censor_until_ns; /* content captured at or before this airs censored; 0 for none */
+	uint32_t delay_ms;        /* delay of the current arming; 0 when not armed */
+	uint64_t stop_at_ns;      /* when stop after delay stops the outputs; 0 when not counting down */
 } cb;
 
 /* ------------------------------------------------------------------------- */
 /* Censoring (any thread)                                                     */
 
-static void reset_censor(void)
+static void reset_status(void)
 {
-	pthread_mutex_lock(&cb.censor_mutex);
+	pthread_mutex_lock(&cb.mutex);
 	cb.censor_until_ns = 0;
-	pthread_mutex_unlock(&cb.censor_mutex);
+	cb.delay_ms = 0;
+	cb.stop_at_ns = 0;
+	pthread_mutex_unlock(&cb.mutex);
+}
+
+void cb_get_status(struct cb_status *status)
+{
+	uint64_t now = os_gettime_ns();
+
+	pthread_mutex_lock(&cb.mutex);
+	status->armed = os_atomic_load_bool(&cb.armed);
+	status->delay_ms = status->armed ? cb.delay_ms : 0;
+	status->stopping = status->armed && cb.stop_at_ns;
+	status->stop_remaining_ms =
+		status->stopping ? (cb.stop_at_ns > now ? (int64_t)((cb.stop_at_ns - now) / 1000000ULL) : 0) : -1;
+	/* Censored content is airing or still to air while the last censored capture hasn't aired yet. */
+	status->censoring = status->armed && cb.censor_until_ns &&
+			    cb.censor_until_ns + (uint64_t)cb.delay_ms * 1000000ULL > now;
+	pthread_mutex_unlock(&cb.mutex);
 }
 
 bool cb_is_armed(void)
@@ -109,9 +129,9 @@ void cb_censor_press(void)
 
 	/* Everything captured up to now that hasn't aired yet airs censored. Each press moves this point forward. */
 	uint64_t now = os_gettime_ns();
-	pthread_mutex_lock(&cb.censor_mutex);
+	pthread_mutex_lock(&cb.mutex);
 	cb.censor_until_ns = now;
-	pthread_mutex_unlock(&cb.censor_mutex);
+	pthread_mutex_unlock(&cb.mutex);
 
 	obs_log(LOG_INFO, "Censoring the buffer");
 }
@@ -120,9 +140,9 @@ uint64_t cb_censor_until(void)
 {
 	uint64_t until;
 
-	pthread_mutex_lock(&cb.censor_mutex);
+	pthread_mutex_lock(&cb.mutex);
 	until = cb.censor_until_ns;
-	pthread_mutex_unlock(&cb.censor_mutex);
+	pthread_mutex_unlock(&cb.mutex);
 	return until;
 }
 
@@ -130,9 +150,9 @@ bool cb_is_censored(uint64_t capture_ns)
 {
 	bool censored;
 
-	pthread_mutex_lock(&cb.censor_mutex);
+	pthread_mutex_lock(&cb.mutex);
 	censored = cb.censor_until_ns && capture_ns <= cb.censor_until_ns;
-	pthread_mutex_unlock(&cb.censor_mutex);
+	pthread_mutex_unlock(&cb.mutex);
 	return censored;
 }
 
@@ -148,7 +168,7 @@ static bool arm(void)
 {
 	cb_settings_free(&cb.settings);
 	cb_settings_load(&cb.settings);
-	reset_censor();
+	reset_status();
 
 	enum cb_video_result video = cb_video_arm(&cb.settings);
 	if (video != CB_VIDEO_OK) {
@@ -176,6 +196,9 @@ static bool arm(void)
 		return false;
 	}
 
+	pthread_mutex_lock(&cb.mutex);
+	cb.delay_ms = cb.settings.delay_ms;
+	pthread_mutex_unlock(&cb.mutex);
 	os_atomic_set_bool(&cb.armed, true);
 	cb.armed_at = os_gettime_ns();
 	cb.gpu_memory_logged = false;
@@ -193,7 +216,7 @@ static void disarm(void)
 	cb_audio_disarm();
 	cb_video_disarm();
 
-	reset_censor();
+	reset_status();
 	cb.stopping = false;
 	cb.stop_generation++;
 	obs_log(LOG_INFO, "Disarmed");
@@ -311,8 +334,14 @@ static void output_stopped(enum output_kind kind)
  * delayed picture, so they don't count. Raw outputs such as the virtual camera have no encoders, so their own
  * video is checked instead.
  */
+struct other_canvas {
+	struct dstr name;
+	bool replay_buffer; /* a replay buffer, such as Aitum Vertical's Backtrack */
+};
+
 static bool find_other_canvas(void *param, obs_output_t *output)
 {
+	struct other_canvas *found = param;
 	if (!obs_output_active(output))
 		return true;
 
@@ -336,7 +365,13 @@ static bool find_other_canvas(void *param, obs_output_t *output)
 	}
 
 	if (other) {
-		dstr_copy(param, obs_output_get_name(output));
+		/* OBS names its virtual camera output internally; say what the user knows it as. */
+		const char *id = obs_output_get_id(output);
+		if (id && strcmp(id, "virtualcam_output") == 0)
+			dstr_copy(&found->name, obs_module_text("CensorBuffer.Output.VirtualCamera"));
+		else
+			dstr_copy(&found->name, obs_output_get_name(output));
+		found->replay_buffer = id && strcmp(id, "replay_buffer") == 0;
 		return false;
 	}
 	return true;
@@ -347,8 +382,9 @@ static void check_other_canvases(void)
 	if (!os_atomic_load_bool(&cb.armed) || cb.other_canvas_warned)
 		return;
 
-	struct dstr name = {0};
-	obs_enum_outputs(find_other_canvas, &name);
+	struct other_canvas found = {0};
+	obs_enum_outputs(find_other_canvas, &found);
+	struct dstr name = found.name;
 	if (name.len) {
 		cb.other_canvas_warned = true;
 		obs_log(LOG_WARNING, "Output '%s' uses another canvas: its picture isn't delayed but its audio is",
@@ -360,6 +396,10 @@ static void check_other_canvases(void)
 		char seconds[32];
 		snprintf(seconds, sizeof(seconds), "%g", cb.settings.delay_ms / 1000.0);
 		dstr_replace(&text, "%2", seconds);
+		if (found.replay_buffer) {
+			dstr_cat(&text, "\n\n");
+			dstr_cat(&text, obs_module_text("CensorBuffer.Warning.OtherCanvasReplay"));
+		}
 		cb_ui_warning(obs_module_text("CensorBuffer.Warning.Title"), text.array);
 		dstr_free(&text);
 	}
@@ -413,6 +453,9 @@ static void finish_stop(void *data)
 		return;
 
 	cb.stopping = false;
+	pthread_mutex_lock(&cb.mutex);
+	cb.stop_at_ns = 0;
+	pthread_mutex_unlock(&cb.mutex);
 	obs_log(LOG_INFO, "Stop after delay: stopping all outputs");
 
 	if (obs_frontend_streaming_active())
@@ -438,7 +481,9 @@ static void begin_stop(void *data)
 
 	cb.stopping = true;
 	cb.stop_generation++;
+	pthread_mutex_lock(&cb.mutex);
 	cb.stop_at_ns = os_gettime_ns() + (uint64_t)(cb.settings.delay_ms + STOP_MARGIN_MS) * 1000000ULL;
+	pthread_mutex_unlock(&cb.mutex);
 	obs_log(LOG_INFO, "Stop after delay: stopping in %u ms", cb.settings.delay_ms);
 	cb_ui_call_later((int)cb.settings.delay_ms + STOP_MARGIN_MS, finish_stop,
 			 (void *)(uintptr_t)cb.stop_generation);
@@ -446,10 +491,9 @@ static void begin_stop(void *data)
 
 int64_t cb_stop_remaining_ms(void)
 {
-	if (!cb.stopping)
-		return -1;
-	uint64_t now = os_gettime_ns();
-	return now >= cb.stop_at_ns ? 0 : (int64_t)((cb.stop_at_ns - now) / 1000000ULL);
+	struct cb_status status;
+	cb_get_status(&status);
+	return status.stop_remaining_ms;
 }
 
 void cb_request_stop_after_delay(void)
@@ -550,7 +594,7 @@ static void on_save(obs_data_t *save_data, bool saving, void *data)
 
 void cb_load(void)
 {
-	pthread_mutex_init(&cb.censor_mutex, NULL);
+	pthread_mutex_init(&cb.mutex, NULL);
 	cb_hotkeys_register();
 	cb_settings_dialog_register();
 	obs_frontend_add_event_callback(on_event, NULL);
@@ -561,5 +605,5 @@ void cb_unload(void)
 {
 	obs_frontend_remove_save_callback(on_save, NULL);
 	obs_frontend_remove_event_callback(on_event, NULL);
-	pthread_mutex_destroy(&cb.censor_mutex);
+	pthread_mutex_destroy(&cb.mutex);
 }

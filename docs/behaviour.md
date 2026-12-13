@@ -120,6 +120,11 @@ but their **audio is**, because every canvas shares OBS's audio. Their outputs a
 delay length. The plugin warns, naming the output, when an output on another canvas is running.
 Support for other canvases may come later.
 
+Aitum Vertical's **Backtrack** keeps a replay buffer of the vertical canvas running in the
+background, so it triggers this warning every time you go live or record. We recommend turning
+Backtrack off in Aitum Vertical's settings while you use the censor buffer: a backtrack you save
+would have its sound out of sync with its picture.
+
 ## Enhanced Broadcasting
 
 Enhanced Broadcasting (multitrack video) is delayed along with the main canvas. Known limitation: if
@@ -165,6 +170,6 @@ values:
 |---|---|---|
 | `Censor` | Same as pressing Censor | `censored`: whether it censored; `error` if not armed |
 | `StopAfterDelay` | Same as pressing Stop after delay | `stopping`: whether it started; `error` if not armed |
-| `GetStatus` | Reports whether the censor buffer is armed | `armed` |
+| `GetStatus` | Reports the censor buffer's state | `armed`; `delayMs` (0 when not armed); `censoring` (censored content is airing or still to air); `stopping` and `stopRemainingMs` (−1 when not stopping) |
 
 Requests made while no output is running do nothing.

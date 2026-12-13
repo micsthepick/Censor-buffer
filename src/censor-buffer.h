@@ -44,8 +44,19 @@ uint64_t cb_censor_until(void);
 /* Stop after delay, any thread: stops all delayed outputs once everything buffered has aired. */
 void cb_request_stop_after_delay(void);
 
-/* UI thread: milliseconds until stop after delay stops the outputs, or -1 if it isn't counting down. */
+/* Any thread: milliseconds until stop after delay stops the outputs, or -1 if it isn't counting down. */
 int64_t cb_stop_remaining_ms(void);
+
+struct cb_status {
+	bool armed;
+	uint32_t delay_ms;         /* 0 when not armed */
+	bool stopping;             /* stop after delay is counting down */
+	int64_t stop_remaining_ms; /* -1 when not stopping */
+	bool censoring;            /* censored content is airing now or still to air */
+};
+
+/* Any thread. */
+void cb_get_status(struct cb_status *status);
 
 #ifdef __cplusplus
 }

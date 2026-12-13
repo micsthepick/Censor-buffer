@@ -64,7 +64,13 @@ static void request_get_status(obs_data_t *request, obs_data_t *response, void *
 {
 	(void)request;
 	(void)data;
-	obs_data_set_bool(response, "armed", cb_is_armed());
+	struct cb_status status;
+	cb_get_status(&status);
+	obs_data_set_bool(response, "armed", status.armed);
+	obs_data_set_int(response, "delayMs", status.delay_ms);
+	obs_data_set_bool(response, "censoring", status.censoring);
+	obs_data_set_bool(response, "stopping", status.stopping);
+	obs_data_set_int(response, "stopRemainingMs", status.stop_remaining_ms);
 }
 
 void cb_websocket_register(void)
