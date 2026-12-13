@@ -16,6 +16,8 @@ uniform texture2d plane_uv;
 // Frames are stacked in tall textures. Chroma is sampled between texels, so its v is kept inside this frame's
 // rows (texel centres of the first and last) to stop the neighbouring frame bleeding into the top and bottom.
 uniform float2 chroma_v_range = {0.0, 1.0};
+// One texel along the box blur's direction: (1 / width, 0) across, (0, 1 / height) down.
+uniform float2 blur_step;
 
 sampler_state point_sampler {
 	Filter   = Point;
@@ -100,6 +102,25 @@ float4 PSDecodeFloat(VertData v_in) : TARGET
 float4 PSCopy(VertData v_in) : TARGET
 {
 	return image.Sample(linear_sampler, v_in.uv);
+}
+
+// One direction of the box blur: the average of 8 texels each side and the texel itself. Clamped
+// addressing repeats the edge texels past the edge.
+float4 PSBoxBlur(VertData v_in) : TARGET
+{
+	float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+	for (float i = -8.0; i <= 8.0; i += 1.0)
+		sum += image.Sample(point_sampler, v_in.uv + blur_step * i);
+	return sum / 17.0;
+}
+
+technique BoxBlur
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSBoxBlur(v_in);
+	}
 }
 
 technique EncodeY

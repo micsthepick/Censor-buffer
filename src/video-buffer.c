@@ -49,7 +49,11 @@ with this program. If not, see <https://www.gnu.org/licenses/>
  * while rendering, so taking them the other way round could deadlock.
  */
 
-#define BLUR_LEVELS 5 /* halvings: a 1920-wide canvas blurs at 60 px wide */
+/* The blur works on the picture shrunk to this many pixels on its longer side, so it's equally strong at every
+ * canvas size. The box blur there averages 8 pixels each side (radius set in the effect), about 7% of the picture.
+ * BLUR_LEVELS covers halving the largest canvas down to that size, plus one step. */
+#define BLUR_SIZE 240
+#define BLUR_LEVELS 8
 
 #define MAX_PAGE_SIZE 16384 /* the largest texture Direct3D 11 guarantees; OpenGL drivers allow at least this */
 
@@ -95,12 +99,15 @@ static struct {
 	gs_eparam_t *p_plane_y;
 	gs_eparam_t *p_plane_uv;
 	gs_eparam_t *p_chroma_v_range;
+	gs_eparam_t *p_blur_step;
 	gs_technique_t *t_encode_y; /* the 8-bit or float variant, to suit the canvas */
 	gs_technique_t *t_encode_uv;
 	gs_technique_t *t_decode;
 	gs_technique_t *t_copy;
+	gs_technique_t *t_box_blur;
 
 	gs_texrender_t *blur[BLUR_LEVELS + 1];
+	gs_texrender_t *blur_across; /* the box blur's first pass */
 
 	struct picture fill;
 	struct picture censor;
@@ -168,20 +175,53 @@ static void copy_texture(gs_texture_t *tex, uint32_t cx, uint32_t cy)
 	run_technique(vb.t_copy, cx, cy);
 }
 
-/* Draws a heavily blurred version of a stored frame onto the current target, by shrinking it in halves and
- * growing it back. Each step samples between pixels, so it averages them instead of skipping any. */
+/* Runs one direction of the box blur from tex onto the current target. */
+static void box_blur_pass(gs_texture_t *tex, uint32_t cx, uint32_t cy, float step_x, float step_y)
+{
+	struct vec2 step;
+	vec2_set(&step, step_x, step_y);
+	gs_effect_set_texture(vb.p_image, tex);
+	gs_effect_set_vec2(vb.p_blur_step, &step);
+	run_technique(vb.t_box_blur, cx, cy);
+}
+
+/*
+ * Draws a heavily blurred version of a stored frame onto the current target. Shrinking alone only lowers the
+ * resolution, which can leave shapes recognisable, so the frame is shrunk to BLUR_SIZE on its longer side, box
+ * blurred there across and down, and grown back. Shrinking and growing go in steps of at most a halving, each
+ * sampling between pixels, so they average every pixel instead of skipping any.
+ */
 static void draw_blurred(const struct slot *slot, gs_texture_t *main_target, enum gs_color_space space)
 {
 	uint32_t cx[BLUR_LEVELS + 1], cy[BLUR_LEVELS + 1];
 	cx[0] = vb.width;
 	cy[0] = vb.height;
-	for (int i = 1; i <= BLUR_LEVELS; i++) {
-		cx[i] = cx[i - 1] / 2 ? cx[i - 1] / 2 : 1;
-		cy[i] = cy[i - 1] / 2 ? cy[i - 1] / 2 : 1;
+
+	/* Halve while the result is still at least BLUR_SIZE on the longer side, then take one last smaller step
+	 * down to exactly BLUR_SIZE. A canvas no bigger than BLUR_SIZE is blurred at its own size. */
+	uint32_t longest = vb.width > vb.height ? vb.width : vb.height;
+	uint32_t final_cx = vb.width, final_cy = vb.height;
+	if (longest > BLUR_SIZE) {
+		final_cx = (uint32_t)((uint64_t)vb.width * BLUR_SIZE / longest);
+		final_cy = (uint32_t)((uint64_t)vb.height * BLUR_SIZE / longest);
+		final_cx = final_cx ? final_cx : 1;
+		final_cy = final_cy ? final_cy : 1;
+	}
+	int levels = 0;
+	while (levels < BLUR_LEVELS && (cx[levels] > final_cx || cy[levels] > final_cy)) {
+		uint32_t next_cx = cx[levels] / 2, next_cy = cy[levels] / 2;
+		if (next_cx < final_cx || next_cy < final_cy) {
+			next_cx = final_cx;
+			next_cy = final_cy;
+		}
+		levels++;
+		cx[levels] = next_cx;
+		cy[levels] = next_cy;
 	}
 
-	for (int i = 0; i <= BLUR_LEVELS; i++)
+	for (int i = 0; i <= levels; i++)
 		gs_texrender_reset(vb.blur[i]);
+	gs_texrender_reset(vb.blur_across);
 
 	if (gs_texrender_begin(vb.blur[0], cx[0], cy[0])) {
 		gs_ortho(0.0f, (float)cx[0], 0.0f, (float)cy[0], -100.0f, 100.0f);
@@ -190,7 +230,7 @@ static void draw_blurred(const struct slot *slot, gs_texture_t *main_target, enu
 	}
 
 	/* Shrink: level i from level i - 1. */
-	for (int i = 1; i <= BLUR_LEVELS; i++) {
+	for (int i = 1; i <= levels; i++) {
 		if (gs_texrender_begin(vb.blur[i], cx[i], cy[i])) {
 			gs_ortho(0.0f, (float)cx[i], 0.0f, (float)cy[i], -100.0f, 100.0f);
 			copy_texture(gs_texrender_get_texture(vb.blur[i - 1]), cx[i], cy[i]);
@@ -198,8 +238,22 @@ static void draw_blurred(const struct slot *slot, gs_texture_t *main_target, enu
 		}
 	}
 
-	/* Grow back: level i - 1 from level i, reusing the shrink textures. */
-	for (int i = BLUR_LEVELS; i > 1; i--) {
+	/* Box blur the smallest level: across into blur_across, then down back into the smallest level. */
+	uint32_t bx = cx[levels], by = cy[levels];
+	if (gs_texrender_begin(vb.blur_across, bx, by)) {
+		gs_ortho(0.0f, (float)bx, 0.0f, (float)by, -100.0f, 100.0f);
+		box_blur_pass(gs_texrender_get_texture(vb.blur[levels]), bx, by, 1.0f / (float)bx, 0.0f);
+		gs_texrender_end(vb.blur_across);
+	}
+	gs_texrender_reset(vb.blur[levels]);
+	if (gs_texrender_begin(vb.blur[levels], bx, by)) {
+		gs_ortho(0.0f, (float)bx, 0.0f, (float)by, -100.0f, 100.0f);
+		box_blur_pass(gs_texrender_get_texture(vb.blur_across), bx, by, 0.0f, 1.0f / (float)by);
+		gs_texrender_end(vb.blur[levels]);
+	}
+
+	/* Grow back: level i - 1 from level i, reusing the shrink textures, up to level 1. */
+	for (int i = levels; i > 1; i--) {
 		gs_texrender_reset(vb.blur[i - 1]);
 		if (gs_texrender_begin(vb.blur[i - 1], cx[i - 1], cy[i - 1])) {
 			gs_ortho(0.0f, (float)cx[i - 1], 0.0f, (float)cy[i - 1], -100.0f, 100.0f);
@@ -211,7 +265,7 @@ static void draw_blurred(const struct slot *slot, gs_texture_t *main_target, enu
 	gs_set_render_target_with_color_space(main_target, NULL, space);
 	gs_set_viewport(0, 0, (int)vb.width, (int)vb.height);
 	gs_ortho(0.0f, (float)vb.width, 0.0f, (float)vb.height, -100.0f, 100.0f);
-	copy_texture(gs_texrender_get_texture(vb.blur[1]), vb.width, vb.height);
+	copy_texture(gs_texrender_get_texture(vb.blur[levels ? 1 : 0]), vb.width, vb.height);
 }
 
 /* Fits the image inside the canvas, keeping its shape, over the picture's colour. */
@@ -457,6 +511,8 @@ static void free_buffer(void)
 		gs_texrender_destroy(vb.blur[i]);
 		vb.blur[i] = NULL;
 	}
+	gs_texrender_destroy(vb.blur_across);
+	vb.blur_across = NULL;
 
 	free_picture(&vb.fill);
 	free_picture(&vb.censor);
@@ -481,8 +537,10 @@ static bool load_effect(void)
 	vb.t_encode_uv = gs_effect_get_technique(vb.effect, vb.hdr ? "EncodeUVFloat" : "EncodeUV");
 	vb.t_decode = gs_effect_get_technique(vb.effect, vb.hdr ? "DecodeFloat" : "Decode");
 	vb.t_copy = gs_effect_get_technique(vb.effect, "Copy");
+	vb.p_blur_step = gs_effect_get_param_by_name(vb.effect, "blur_step");
+	vb.t_box_blur = gs_effect_get_technique(vb.effect, "BoxBlur");
 	return vb.p_image && vb.p_plane_y && vb.p_plane_uv && vb.p_chroma_v_range && vb.t_encode_y && vb.t_encode_uv &&
-	       vb.t_decode && vb.t_copy;
+	       vb.t_decode && vb.t_copy && vb.p_blur_step && vb.t_box_blur;
 }
 
 /*
@@ -628,6 +686,7 @@ enum cb_video_result cb_video_arm(const struct cb_settings *settings)
 
 	for (int i = 0; i <= BLUR_LEVELS; i++)
 		vb.blur[i] = gs_texrender_create(vb.hdr ? GS_RGBA16F : GS_RGBA, GS_ZS_NONE);
+	vb.blur_across = gs_texrender_create(vb.hdr ? GS_RGBA16F : GS_RGBA, GS_ZS_NONE);
 
 	set_up_picture(&vb.fill, fill_kind(settings->fill_mode), settings->fill_colour, settings->fill_image);
 	set_up_picture(&vb.censor, censor_kind(settings->censor_mode), settings->censor_colour, settings->censor_image);
