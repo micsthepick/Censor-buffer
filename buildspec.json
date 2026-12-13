@@ -25,9 +25,6 @@
             "hashes": {
                 "macos": "b216560cea8497207f9fc350c713716fb84aec6b973bb0ff8ac6add7734abad5",
                 "windows-x64": "78cd7a138464bb6edcdd3b85fcd63a5a7c69e369629963f3bc395bab74fb3f47"
-            },
-            "debugSymbols": {
-                "windows-x64": "b45153ebb8f28c26d3db4425934687a6ac37d656947bbbb519cd5fb4fb3e7da6"
             }
         }
     },
