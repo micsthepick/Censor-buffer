@@ -40,8 +40,9 @@ The censor buffer **arms when the first output starts** and **disarms when the l
 ## Censoring
 
 - Pressing the censor hotkey censors **the whole buffer**: everything that hasn't aired yet.
-- There is no cooldown. Holding the hotkey, or pressing it again, also censors whatever has entered
-  the buffer since.
+- There is no cooldown. Press it again at any time, even before the buffer has refilled, and it
+  censors the whole buffer again, including whatever has entered it since the last press. Holding
+  the hotkey does nothing extra.
 - There is no uncensoring. Once censored, a section airs censored.
 - The censored picture is configurable: a **solid colour** (black by default), a **static image**
   (chosen by file path; falls back to the solid colour if the file is missing), or a **blur** of the
