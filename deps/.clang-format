@@ -1,0 +1,3 @@
+# Third-party code, kept exactly as obs-websocket ships it.
+DisableFormat: true
+SortIncludes: Never
