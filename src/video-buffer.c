@@ -57,9 +57,6 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #define MAX_PAGE_SIZE 16384 /* the largest texture Direct3D 11 guarantees; OpenGL drivers allow at least this */
 
-/* GPU memory to keep free after arming, for the encoders OBS starts next and for everything else. */
-#define GPU_HEADROOM_BYTES 500000000ULL
-
 struct page {
 	gs_texture_t *y;  /* width × (height × frames) */
 	gs_texture_t *uv; /* width/2 × (height/2 × frames) */
@@ -662,6 +659,17 @@ enum cb_video_result cb_video_arm(const struct cb_settings *settings)
 	uint64_t free_before = 0, free_after = 0;
 	bool measured = cb_gpu_free_bytes(&free_before);
 
+	/* A reservation bigger than the free memory doesn't fail on every driver: NVIDIA's OpenGL driver moves the
+	 * overflow to system memory, freezing OBS while it does. So check that the buffer fits first. Textures
+	 * take a little more than their pixels, hence the 2%. */
+	uint64_t needed = frame_bytes(vb.width, vb.height, vb.hdr) * vb.slot_count / 100 * 102;
+	if (measured && needed > free_before) {
+		obs_log(LOG_WARNING, "Not enough GPU memory: the buffer needs about %llu MB and %llu MB is free",
+			(unsigned long long)(needed / 1000000), (unsigned long long)(free_before / 1000000));
+		result = CB_VIDEO_NO_GPU_MEMORY;
+		goto done;
+	}
+
 	if (!allocate_pages()) {
 		result = CB_VIDEO_NO_GPU_MEMORY;
 		goto done;
@@ -671,15 +679,6 @@ enum cb_video_result cb_video_arm(const struct cb_settings *settings)
 	if (measured && cb_gpu_free_bytes(&free_after)) {
 		obs_log(LOG_INFO, "GPU memory: %llu MB free before arming, %llu MB after",
 			(unsigned long long)(free_before / 1000000), (unsigned long long)(free_after / 1000000));
-		if (free_after < GPU_HEADROOM_BYTES) {
-			obs_log(LOG_WARNING,
-				"Not enough GPU memory: %llu MB would be left after the %llu MB buffer, and %llu MB must "
-				"stay free for encoding",
-				(unsigned long long)(free_after / 1000000), (unsigned long long)(bytes / 1000000),
-				(unsigned long long)(GPU_HEADROOM_BYTES / 1000000));
-			result = CB_VIDEO_NO_GPU_MEMORY;
-			goto done;
-		}
 	} else {
 		obs_log(LOG_INFO, "GPU memory: can't measure free memory with this graphics driver");
 	}

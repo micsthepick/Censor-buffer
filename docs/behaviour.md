@@ -145,12 +145,19 @@ With a 10-bit or HDR colour format (*Settings → Advanced → Video*), frames a
 precision so HDR highlights survive, which takes **twice** the memory shown above. The settings
 window shows the estimate for your current canvas.
 
-The whole buffer is reserved on the GPU as soon as the censor buffer arms. If that would leave less
-than 0.5 GB of GPU memory free for OBS's encoders and other programs, or the buffer can't be
-allocated at all, the censor buffer won't arm and asks you to shorten the delay, lower your canvas
-resolution or close other programs using the GPU. There is no fallback to system memory. The
-settings window shows how much GPU memory is free (on Windows, and on Linux with NVIDIA or AMD
+The whole buffer is reserved on the GPU as soon as the censor buffer arms. If it doesn't fit in the
+GPU memory free at that moment, the censor buffer won't arm and asks you to shorten the delay, lower
+your canvas resolution or close other programs using the GPU. There is no fallback to system memory.
+The settings window shows how much GPU memory is free (on Windows, and on Linux with NVIDIA or AMD
 drivers).
+
+The censor buffer arms before OBS starts its encoders, so leave GPU memory free for them. Measured
+with NVIDIA's HEVC encoder, one encoder takes about 0.3 GB at 720p, 0.45 GB at 1080p, 0.6 GB at
+1080p HDR, 0.8 GB at 4K and 1.2 GB at 4K HDR, and a little more while it starts. Every encoder
+needs its own: streaming and recording with separate encoders, or an output on another canvas such
+as Aitum Vertical's recording or Backtrack. If one can't get memory, OBS reports that the output
+failed to start, or falls back to a slower encoder (and Aitum Vertical 1.6.4 then crashes when OBS
+quits).
 
 ## Settings
 
