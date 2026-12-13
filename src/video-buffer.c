@@ -18,6 +18,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include "video-buffer.h"
 #include "censor-buffer.h"
+#include "gpu-memory.h"
 
 #include <graphics/image-file.h>
 #include <obs-module.h>
@@ -30,10 +31,17 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 /*
  * Delays OBS's main canvas on the GPU.
  *
- * After OBS renders the main canvas each frame, the render hook stores the frame in a ring of NV12 textures,
+ * After OBS renders the main canvas each frame, the render hook stores the frame in a ring of Y and UV planes,
  * tagged with OBS's frame time, then overwrites the canvas with the newest stored frame that is at least the delay
  * old. Matching frames by time, not by count, keeps the picture exactly as late as the audio, even when OBS
  * drops or lags frames.
+ *
+ * Frames are stacked in a few tall "page" textures rather than one texture each: drivers pad every texture (by
+ * about 2 MB each on NVIDIA), which made separate 1080p frames take 70% more memory than their pixels.
+ *
+ * Drivers also only reserve a texture's memory when it's first drawn to, so arming clears every page straight
+ * away. Otherwise the buffer would grow over the first few seconds and could run the GPU out of memory after the
+ * encoder had already started, which crashed NVIDIA's encoder rather than failing cleanly.
  *
  * Everything the render hook reads is set up or torn down inside obs_enter_graphics(), which the graphics thread
  * also holds while rendering, so the hook never sees a half-built buffer. The hook itself is added after arming
@@ -43,9 +51,20 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #define BLUR_LEVELS 5 /* halvings: a 1920-wide canvas blurs at 60 px wide */
 
+#define MAX_PAGE_SIZE 16384 /* the largest texture Direct3D 11 guarantees; OpenGL drivers allow at least this */
+
+/* GPU memory to keep free after arming, for the encoders OBS starts next and for everything else. */
+#define GPU_HEADROOM_BYTES 500000000ULL
+
+struct page {
+	gs_texture_t *y;  /* width × (height × frames) */
+	gs_texture_t *uv; /* width/2 × (height/2 × frames) */
+	uint32_t frames;
+};
+
 struct slot {
-	gs_texture_t *y;
-	gs_texture_t *uv;
+	struct page *page;
+	uint32_t row;  /* position in the page, in frames */
 	uint64_t time; /* OBS frame time; 0 for empty */
 };
 
@@ -63,6 +82,8 @@ static struct {
 	uint32_t height;
 	uint64_t delay_ns;
 
+	struct page *pages;
+	size_t page_count;
 	struct slot *slots;
 	size_t slot_count;
 	size_t next;  /* slot written next */
@@ -73,6 +94,7 @@ static struct {
 	gs_eparam_t *p_image;
 	gs_eparam_t *p_plane_y;
 	gs_eparam_t *p_plane_uv;
+	gs_eparam_t *p_chroma_v_range;
 	gs_technique_t *t_encode_y; /* the 8-bit or float variant, to suit the canvas */
 	gs_technique_t *t_encode_uv;
 	gs_technique_t *t_decode;
@@ -99,30 +121,45 @@ static void run_technique(gs_technique_t *tech, uint32_t cx, uint32_t cy)
 	gs_technique_end(tech);
 }
 
-static void set_target(gs_texture_t *tex, uint32_t cx, uint32_t cy)
+/* Targets one frame's rows of a page texture. */
+static void set_target_rows(gs_texture_t *tex, uint32_t row, uint32_t cx, uint32_t cy)
 {
 	gs_set_render_target_with_color_space(tex, NULL, GS_CS_SRGB);
-	gs_set_viewport(0, 0, (int)cx, (int)cy);
+	gs_set_viewport(0, (int)(row * cy), (int)cx, (int)cy);
 	gs_ortho(0.0f, (float)cx, 0.0f, (float)cy, -100.0f, 100.0f);
 }
 
 /* gs_technique_end() clears every effect parameter, so each technique needs its textures set again. */
-static void encode(gs_texture_t *source, struct slot *slot)
+static void encode(gs_texture_t *source, const struct slot *slot)
 {
-	set_target(slot->y, vb.width, vb.height);
+	set_target_rows(slot->page->y, slot->row, vb.width, vb.height);
 	gs_effect_set_texture(vb.p_image, source);
 	run_technique(vb.t_encode_y, vb.width, vb.height);
 
-	set_target(slot->uv, vb.width / 2, vb.height / 2);
+	set_target_rows(slot->page->uv, slot->row, vb.width / 2, vb.height / 2);
 	gs_effect_set_texture(vb.p_image, source);
 	run_technique(vb.t_encode_uv, vb.width / 2, vb.height / 2);
 }
 
+/* Draws a stored frame at 0,0, canvas-sized. */
 static void decode(const struct slot *slot)
 {
-	gs_effect_set_texture(vb.p_plane_y, slot->y);
-	gs_effect_set_texture(vb.p_plane_uv, slot->uv);
-	run_technique(vb.t_decode, vb.width, vb.height);
+	float chroma_rows = (float)(slot->page->frames * (vb.height / 2));
+	float first = (float)(slot->row * (vb.height / 2));
+	struct vec2 range;
+	vec2_set(&range, (first + 0.5f) / chroma_rows, (first + (float)(vb.height / 2) - 0.5f) / chroma_rows);
+
+	gs_effect_set_texture(vb.p_plane_y, slot->page->y);
+	gs_effect_set_texture(vb.p_plane_uv, slot->page->uv);
+	gs_effect_set_vec2(vb.p_chroma_v_range, &range);
+	size_t passes = gs_technique_begin(vb.t_decode);
+	for (size_t i = 0; i < passes; i++) {
+		if (gs_technique_begin_pass(vb.t_decode, i)) {
+			gs_draw_sprite_subregion(slot->page->y, 0, 0, slot->row * vb.height, vb.width, vb.height);
+			gs_technique_end_pass(vb.t_decode);
+		}
+	}
+	gs_technique_end(vb.t_decode);
 }
 
 static void copy_texture(gs_texture_t *tex, uint32_t cx, uint32_t cy)
@@ -344,11 +381,20 @@ static bool is_high_precision(enum video_format format)
 	}
 }
 
-/* NV12 takes 1.5 bytes a pixel; half-float Y and UV planes take 3. */
+/* 8-bit planes take 1.5 bytes a pixel; half-float planes take 3. Stacking frames keeps padding to a few percent. */
 static uint64_t frame_bytes(uint32_t width, uint32_t height, bool hdr)
 {
 	uint64_t pixels = (uint64_t)width * height;
 	return hdr ? pixels * 3 : pixels * 3 / 2;
+}
+
+uint64_t cb_video_free_gpu_bytes(void)
+{
+	uint64_t free_bytes = 0;
+	obs_enter_graphics();
+	bool measured = cb_gpu_free_bytes(&free_bytes);
+	obs_leave_graphics();
+	return measured ? free_bytes : UINT64_MAX;
 }
 
 uint64_t cb_video_buffer_bytes(uint32_t delay_ms)
@@ -396,13 +442,14 @@ static void free_buffer(void)
 {
 	vb.active = false;
 
-	if (vb.slots) {
-		for (size_t i = 0; i < vb.slot_count; i++) {
-			gs_texture_destroy(vb.slots[i].y);
-			gs_texture_destroy(vb.slots[i].uv);
-		}
-		bfree(vb.slots);
+	for (size_t i = 0; i < vb.page_count; i++) {
+		gs_texture_destroy(vb.pages[i].y);
+		gs_texture_destroy(vb.pages[i].uv);
 	}
+	bfree(vb.pages);
+	vb.pages = NULL;
+	vb.page_count = 0;
+	bfree(vb.slots);
 	vb.slots = NULL;
 	vb.slot_count = 0;
 
@@ -429,12 +476,63 @@ static bool load_effect(void)
 	vb.p_image = gs_effect_get_param_by_name(vb.effect, "image");
 	vb.p_plane_y = gs_effect_get_param_by_name(vb.effect, "plane_y");
 	vb.p_plane_uv = gs_effect_get_param_by_name(vb.effect, "plane_uv");
+	vb.p_chroma_v_range = gs_effect_get_param_by_name(vb.effect, "chroma_v_range");
 	vb.t_encode_y = gs_effect_get_technique(vb.effect, vb.hdr ? "EncodeYFloat" : "EncodeY");
 	vb.t_encode_uv = gs_effect_get_technique(vb.effect, vb.hdr ? "EncodeUVFloat" : "EncodeUV");
 	vb.t_decode = gs_effect_get_technique(vb.effect, vb.hdr ? "DecodeFloat" : "Decode");
 	vb.t_copy = gs_effect_get_technique(vb.effect, "Copy");
-	return vb.p_image && vb.p_plane_y && vb.p_plane_uv && vb.t_encode_y && vb.t_encode_uv && vb.t_decode &&
-	       vb.t_copy;
+	return vb.p_image && vb.p_plane_y && vb.p_plane_uv && vb.p_chroma_v_range && vb.t_encode_y && vb.t_encode_uv &&
+	       vb.t_decode && vb.t_copy;
+}
+
+/*
+ * Inside obs_enter_graphics(), with vb.width, vb.height, vb.hdr, vb.slots and vb.slot_count set. Creates the
+ * pages, assigns slots to them in order, and clears every page so the driver reserves its memory now.
+ */
+static bool allocate_pages(void)
+{
+	uint32_t per_page = MAX_PAGE_SIZE / vb.height;
+	if (per_page < 1)
+		return false;
+	vb.page_count = (vb.slot_count + per_page - 1) / per_page;
+	vb.pages = bzalloc(sizeof(struct page) * vb.page_count);
+
+	gs_texture_t *prev_target = gs_get_render_target();
+	gs_zstencil_t *prev_zs = gs_get_zstencil_target();
+	struct vec4 zero = {0};
+	bool ok = true;
+
+	for (size_t p = 0; p < vb.page_count && ok; p++) {
+		struct page *page = &vb.pages[p];
+		size_t remaining = vb.slot_count - p * per_page;
+		page->frames = (uint32_t)(remaining < per_page ? remaining : per_page);
+
+		page->y = gs_texture_create(vb.width, vb.height * page->frames, vb.hdr ? GS_R16F : GS_R8, 1, NULL,
+					    GS_RENDER_TARGET);
+		page->uv = gs_texture_create(vb.width / 2, vb.height / 2 * page->frames, vb.hdr ? GS_RG16F : GS_R8G8, 1,
+					     NULL, GS_RENDER_TARGET);
+		if (!page->y || !page->uv) {
+			obs_log(LOG_WARNING, "GPU buffer allocation failed at texture %zu of %zu", p + 1,
+				vb.page_count);
+			ok = false;
+			break;
+		}
+
+		gs_set_render_target(page->y, NULL);
+		gs_clear(GS_CLEAR_COLOR, &zero, 1.0f, 0);
+		gs_set_render_target(page->uv, NULL);
+		gs_clear(GS_CLEAR_COLOR, &zero, 1.0f, 0);
+
+		for (uint32_t row = 0; row < page->frames; row++) {
+			struct slot *slot = &vb.slots[p * per_page + row];
+			slot->page = page;
+			slot->row = row;
+		}
+	}
+
+	gs_set_render_target(prev_target, prev_zs);
+	gs_flush();
+	return ok;
 }
 
 static int fill_kind(enum cb_fill_mode mode)
@@ -503,21 +601,29 @@ enum cb_video_result cb_video_arm(const struct cb_settings *settings)
 	vb.first = 0;
 	vb.have_first = false;
 
-	for (size_t i = 0; i < vb.slot_count; i++) {
-		struct slot *slot = &vb.slots[i];
-		bool ok;
-		if (vb.hdr) {
-			slot->y = gs_texture_create(vb.width, vb.height, GS_R16F, 1, NULL, GS_RENDER_TARGET);
-			slot->uv = gs_texture_create(vb.width / 2, vb.height / 2, GS_RG16F, 1, NULL, GS_RENDER_TARGET);
-			ok = slot->y && slot->uv;
-		} else {
-			ok = gs_texture_create_nv12(&slot->y, &slot->uv, vb.width, vb.height, GS_RENDER_TARGET);
-		}
-		if (!ok) {
-			obs_log(LOG_WARNING, "GPU buffer allocation failed at frame %zu of %zu", i, vb.slot_count);
+	uint64_t free_before = 0, free_after = 0;
+	bool measured = cb_gpu_free_bytes(&free_before);
+
+	if (!allocate_pages()) {
+		result = CB_VIDEO_NO_GPU_MEMORY;
+		goto done;
+	}
+
+	uint64_t bytes = frame_bytes(vb.width, vb.height, vb.hdr) * vb.slot_count;
+	if (measured && cb_gpu_free_bytes(&free_after)) {
+		obs_log(LOG_INFO, "GPU memory: %llu MB free before arming, %llu MB after",
+			(unsigned long long)(free_before / 1000000), (unsigned long long)(free_after / 1000000));
+		if (free_after < GPU_HEADROOM_BYTES) {
+			obs_log(LOG_WARNING,
+				"Not enough GPU memory: %llu MB would be left after the %llu MB buffer, and %llu MB must "
+				"stay free for encoding",
+				(unsigned long long)(free_after / 1000000), (unsigned long long)(bytes / 1000000),
+				(unsigned long long)(GPU_HEADROOM_BYTES / 1000000));
 			result = CB_VIDEO_NO_GPU_MEMORY;
 			goto done;
 		}
+	} else {
+		obs_log(LOG_INFO, "GPU memory: can't measure free memory with this graphics driver");
 	}
 
 	for (int i = 0; i <= BLUR_LEVELS; i++)
@@ -527,9 +633,9 @@ enum cb_video_result cb_video_arm(const struct cb_settings *settings)
 	set_up_picture(&vb.censor, censor_kind(settings->censor_mode), settings->censor_colour, settings->censor_image);
 
 	vb.active = true;
-	obs_log(LOG_INFO, "Video buffer: %zu %s frames at %ux%u (about %llu MB of GPU memory)", vb.slot_count,
-		vb.hdr ? "half-float" : "NV12", vb.width, vb.height,
-		(unsigned long long)(frame_bytes(vb.width, vb.height, vb.hdr) * vb.slot_count / 1000000));
+	obs_log(LOG_INFO, "Video buffer: %zu %s frames at %ux%u in %zu textures (about %llu MB of GPU memory)",
+		vb.slot_count, vb.hdr ? "half-float" : "8-bit", vb.width, vb.height, vb.page_count,
+		(unsigned long long)(bytes / 1000000));
 
 done:
 	if (result != CB_VIDEO_OK)

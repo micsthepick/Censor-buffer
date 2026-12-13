@@ -13,6 +13,9 @@ uniform float4x4 ViewProj;
 uniform texture2d image;
 uniform texture2d plane_y;
 uniform texture2d plane_uv;
+// Frames are stacked in tall textures. Chroma is sampled between texels, so its v is kept inside this frame's
+// rows (texel centres of the first and last) to stop the neighbouring frame bleeding into the top and bottom.
+uniform float2 chroma_v_range = {0.0, 1.0};
 
 sampler_state point_sampler {
 	Filter   = Point;
@@ -65,7 +68,8 @@ float4 PSEncodeUV(VertData v_in) : TARGET
 float3 decode_rgb(float2 uv)
 {
 	float y = plane_y.Sample(point_sampler, uv).r;
-	float2 c = plane_uv.Sample(linear_sampler, uv).rg - 0.5;
+	float2 chroma_uv = float2(uv.x, clamp(uv.y, chroma_v_range.x, chroma_v_range.y));
+	float2 c = plane_uv.Sample(linear_sampler, chroma_uv).rg - 0.5;
 	return float3(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x);
 }
 

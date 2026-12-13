@@ -74,6 +74,8 @@ static struct {
 	bool refused;                /* this session started with Stream Delay on, so it stays unarmed */
 	bool unsupported_warned;
 	bool other_canvas_warned;
+	uint64_t armed_at;      /* os_gettime_ns() when armed */
+	bool gpu_memory_logged; /* free GPU memory logged once outputs settled */
 	void *tick_timer;
 	bool stopping;
 	uint32_t stop_generation; /* bumped to cancel a pending stop */
@@ -175,6 +177,8 @@ static bool arm(void)
 	}
 
 	os_atomic_set_bool(&cb.armed, true);
+	cb.armed_at = os_gettime_ns();
+	cb.gpu_memory_logged = false;
 	obs_log(LOG_INFO, "Armed with a %u ms delay", cb.settings.delay_ms);
 	return true;
 }
@@ -362,6 +366,19 @@ static void check_other_canvases(void)
 	dstr_free(&name);
 }
 
+/* Once the encoders have started, records how much GPU memory is left, to show whether the memory kept free at
+ * arming was enough. */
+static void log_gpu_memory_once(void)
+{
+	if (!os_atomic_load_bool(&cb.armed) || cb.gpu_memory_logged || os_gettime_ns() - cb.armed_at < 10000000000ULL)
+		return;
+	cb.gpu_memory_logged = true;
+	uint64_t free_bytes = cb_video_free_gpu_bytes();
+	if (free_bytes != UINT64_MAX)
+		obs_log(LOG_INFO, "GPU memory: %llu MB free with outputs running",
+			(unsigned long long)(free_bytes / 1000000));
+}
+
 static void tick(void *data)
 {
 	(void)data;
@@ -383,6 +400,7 @@ static void tick(void *data)
 	check_stream_delay_while_live();
 	cb_audio_watch_outputs();
 	check_other_canvases();
+	log_gpu_memory_once();
 }
 
 /* ------------------------------------------------------------------------- */

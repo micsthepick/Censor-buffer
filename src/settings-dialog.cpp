@@ -205,16 +205,23 @@ public:
 		layout->addWidget(buttons);
 
 		cb_settings_free(&s);
+		free_gpu_bytes_ = cb_video_free_gpu_bytes();
 		update_memory();
 		update_visibility();
 	}
 
 private:
+	uint64_t free_gpu_bytes_ = UINT64_MAX; /* measured when the window opens */
+
 	void update_memory()
 	{
 		uint32_t ms = (uint32_t)(delay_->value() * 1000.0 + 0.5);
 		double gb = (double)cb_video_buffer_bytes(ms) / 1e9;
-		memory_->setText(T("CensorBuffer.Settings.Memory").arg(QString::number(gb, 'f', 2)));
+		QString text = T("CensorBuffer.Settings.Memory").arg(QString::number(gb, 'f', 2));
+		if (free_gpu_bytes_ != UINT64_MAX)
+			text += " " + T("CensorBuffer.Settings.MemoryFree")
+					      .arg(QString::number((double)free_gpu_bytes_ / 1e9, 'f', 2));
+		memory_->setText(text);
 	}
 
 	void update_visibility()

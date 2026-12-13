@@ -140,9 +140,12 @@ With a 10-bit or HDR colour format (*Settings → Advanced → Video*), frames a
 precision so HDR highlights survive, which takes **twice** the memory shown above. The settings
 window shows the estimate for your current canvas.
 
-If the buffer can't be allocated on the GPU, the censor buffer won't arm and asks you to shorten the
-delay, lower your canvas resolution or close other programs using the GPU. There is no fallback to
-system memory.
+The whole buffer is reserved on the GPU as soon as the censor buffer arms. If that would leave less
+than 0.5 GB of GPU memory free for OBS's encoders and other programs, or the buffer can't be
+allocated at all, the censor buffer won't arm and asks you to shorten the delay, lower your canvas
+resolution or close other programs using the GPU. There is no fallback to system memory. The
+settings window shows how much GPU memory is free (on Windows, and on Linux with NVIDIA or AMD
+drivers).
 
 ## Settings
 

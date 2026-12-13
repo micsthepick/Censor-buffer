@@ -16,6 +16,14 @@ add_library(${CMAKE_PROJECT_NAME} MODULE)
 find_package(libobs REQUIRED)
 target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE OBS::libobs)
 
+if(WIN32)
+  # IIDs for the DXGI video memory query in src/gpu-memory.c
+  target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE dxguid)
+elseif(NOT APPLE)
+  # dlopen for the OpenGL video memory query in src/gpu-memory.c
+  target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE ${CMAKE_DL_LIBS})
+endif()
+
 if(ENABLE_FRONTEND_API)
   find_package(obs-frontend-api REQUIRED)
   target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE OBS::obs-frontend-api)
@@ -48,6 +56,7 @@ target_sources(
     src/hotkeys.c
     src/settings.c
     src/video-buffer.c
+    src/gpu-memory.c
     src/controls.cpp
     src/settings-dialog.cpp
     src/websocket.c

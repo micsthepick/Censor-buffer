@@ -38,6 +38,9 @@ void cb_video_disarm(void);
 /* Approximate GPU memory the buffer needs for the current canvas, in bytes. */
 uint64_t cb_video_buffer_bytes(uint32_t delay_ms);
 
+/* GPU memory free now, in bytes, or UINT64_MAX where it can't be measured. Takes the graphics lock. */
+uint64_t cb_video_free_gpu_bytes(void);
+
 #ifdef __cplusplus
 }
 #endif
