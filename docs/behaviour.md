@@ -34,7 +34,7 @@ The censor buffer **arms when the first output starts** and **disarms when the l
     screen.
 - If an output is already running when you start another (for example, you start recording, then
   streaming), the new output joins the delayed program straight away with no gap.
-- When it disarms, the GPU buffer is freed and your audio sync offsets are restored.
+- When it disarms, the GPU buffer and the audio delay are freed.
 - The delay length can't be changed while any output is running.
 
 ## Censoring
@@ -47,21 +47,26 @@ The censor buffer **arms when the first output starts** and **disarms when the l
   (chosen by file path; falls back to the solid colour if the file is missing), or a **blur** of the
   original picture. A light blur may still leave text or faces readable.
 
-### Audio is delayed, not censored
+### Audio during a censored section
 
-Audio is delayed by exactly the same amount as the picture, but it **cannot be censored**. During a
-censored section, the original audio still airs over the censored picture.
+Audio is delayed by exactly the same amount as the picture. What happens to it during a censored
+section is up to you, with a **Mute audio** checkbox:
+
+- **Off** (default): the original audio still airs over the censored picture.
+- **On**: the audio is silenced for the censored section, along with the picture.
 
 ## Audio
 
-- Audio is delayed by adding the delay to every audio source's **Sync Offset**. While the censor
-  buffer is armed, *Advanced Audio Properties* shows your offsets plus the delay; your original
-  offsets are restored when it disarms, and after a crash on the next launch.
-- **Audio monitoring is not delayed.** You hear your sources live.
-  - Known limitation (Windows): monitoring of sources that also have their own video (media
-    sources, capture cards with audio) may go silent when the delay is between 75 ms and 5 s.
-- Because every canvas shares OBS's audio, other canvases get delayed audio too. See
-  [Other canvases](#other-canvases).
+- Audio is delayed by holding back OBS's **mixed output audio** on every audio track. Your sources
+  and their settings, including *Sync Offset* in *Advanced Audio Properties*, are not changed, and
+  you can adjust them while live as normal.
+- **Audio monitoring is not delayed.** You hear your sources live, capture cards included.
+- Known limitation: in rare cases an output that starts while another is already live (for example,
+  you start the replay buffer while recording) may get one short block (about 21 ms) of undelayed
+  audio at its very start, which then repeats once the delay has passed. In most cases OBS discards
+  that audio anyway, because it arrives before the output's first video frame.
+- Every canvas shares OBS's audio, so outputs on other canvases can get delayed audio without a
+  delayed picture. See [Other canvases](#other-canvases).
 
 ## Stopping
 
@@ -111,8 +116,8 @@ captions either.)
 
 The censor buffer delays the main canvas only. Other canvases — Aitum Vertical, Enhanced
 Broadcasting's extra canvas, or the virtual camera in Scene or Source mode — are **not delayed**,
-but their **audio is**, so their outputs will be out of sync by the delay length. The plugin warns
-when another canvas is active. Support for other canvases may come later.
+but their **audio may be**, so their outputs can be out of sync by the delay length. The plugin
+warns when another canvas is active. Support for other canvases may come later.
 
 ## Enhanced Broadcasting
 
